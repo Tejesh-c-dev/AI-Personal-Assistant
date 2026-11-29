@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   searchGmail: vi.fn(),
   searchDocuments: vi.fn(),
   getGmailMessage: vi.fn(),
+  getGmailMessageMetadata: vi.fn(),
   sendGmail: vi.fn(),
   listCalendarEvents: vi.fn(),
   getCalendarEvent: vi.fn(),
@@ -76,6 +77,7 @@ vi.mock("../google-api", async (importOriginal) => {
       searchGmail: mocks.searchGmail,
       searchDocuments: mocks.searchDocuments,
       getGmailMessage: mocks.getGmailMessage,
+      getGmailMessageMetadata: mocks.getGmailMessageMetadata,
       sendGmail: mocks.sendGmail,
       listCalendarEvents: mocks.listCalendarEvents,
       getCalendarEvent: mocks.getCalendarEvent,
@@ -1193,6 +1195,613 @@ describe("ADK Integration & Security Suite", () => {
         selectedAccount: "work/account",
         connectedLabels: ["work/account"],
       })).toThrow("INVALID_LABEL");
+    });
+  });
+
+  describe("6. Tool Orchestration, Efficiency & Failure Recovery", () => {
+    it("hydrates Gmail search metadata concurrently and preserves partial results if one message fails", async () => {
+      mocks.searchGmail.mockResolvedValue({
+        messages: [
+          { id: "m1", threadId: "t1" },
+          { id: "m2", threadId: "t2" },
+        ],
+      });
+      mocks.getGmailMessageMetadata
+        .mockResolvedValueOnce({
+          id: "m1",
+          threadId: "t1",
+          snippet: "Quarterly budget attached",
+          payload: {
+            headers: [
+              { name: "Subject", value: "Q4 Budget" },
+              { name: "From", value: "finance@example.com" },
+              { name: "To", value: "user1@example.com" },
+              { name: "Date", value: "2026-11-28" },
+            ],
+          },
+        })
+        .mockRejectedValueOnce(new Error("Transient 404"));
+
+      const searchTool = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] })
+        .find((t) => t.name === "personal_gmail_search")!;
+
+      const result = await searchTool.runAsync({ args: { query: "budget" }, toolContext: {} as never });
+
+      expect(mocks.getGmailMessageMetadata).toHaveBeenCalledTimes(2);
+      expect(mocks.getGmailMessage).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        messages: [
+          {
+            id: "m1",
+            threadId: "t1",
+            subject: "Q4 Budget",
+            from: "finance@example.com",
+            to: "user1@example.com",
+            date: "2026-11-28",
+            snippet: "Quarterly budget attached",
+          },
+          { id: "m2", threadId: "t2" },
+        ],
+      });
+    });
+
+    it("extracts bounded plain-text body in gmail.get", async () => {
+      const longBody = "B".repeat(5000);
+      mocks.getGmailMessage.mockResolvedValue({
+        id: "m-body",
+        threadId: "t-body",
+        snippet: "Short snippet",
+        payload: {
+          mimeType: "multipart/alternative",
+          headers: [{ name: "Subject", value: "Body Test" }],
+          parts: [
+            { mimeType: "text/plain", body: { data: Buffer.from(longBody, "utf-8").toString("base64url") } },
+          ],
+        },
+      });
+
+      const getTool = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] })
+        .find((t) => t.name === "personal_gmail_get")!;
+
+      const result = await getTool.runAsync({ args: { messageId: "m-body" }, toolContext: {} as never }) as Record<string, unknown>;
+      expect(result.subject).toBe("Body Test");
+      expect(typeof result.body).toBe("string");
+      expect((result.body as string).length).toBe(4000);
+    });
+
+    it("performs docs.search auto exact-to-partial fallback in a single tool invocation", async () => {
+      mocks.searchDocuments
+        .mockResolvedValueOnce({ files: [] })
+        .mockResolvedValueOnce({
+          files: [{ id: "doc-99", name: "Q4 Roadmap Draft", mimeType: "application/vnd.google-apps.document" }],
+        });
+
+      const docsSearch = buildReadTools({ userId: dummyUser.id, selectedLabels: ["work"] })
+        .find((t) => t.name === "work_docs_search")!;
+
+      const result = await docsSearch.runAsync({ args: { name: "Q4 Roadmap" }, toolContext: {} as never });
+
+      expect(mocks.searchDocuments).toHaveBeenNthCalledWith(1, dummyUser.id, "work", "Q4 Roadmap", "exact", undefined, "acct-uuid-1");
+      expect(mocks.searchDocuments).toHaveBeenNthCalledWith(2, dummyUser.id, "work", "Q4 Roadmap", "partial", undefined, "acct-uuid-1");
+      expect(result).toEqual({
+        files: [{
+          documentId: "doc-99",
+          name: "Q4 Roadmap Draft",
+          mimeType: "application/vnd.google-apps.document",
+          modifiedTime: undefined,
+          webViewLink: undefined,
+          account: "work",
+        }],
+        matchModeUsed: "partial",
+      });
+    });
+
+    it("validates tool parameters before calling Google broker", async () => {
+      const tools = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] });
+      const byName = (name: string) => tools.find((t) => t.name === name)!;
+
+      const badTime = await byName("personal_calendar_list").runAsync({
+        args: { timeMin: "2026-11-30" },
+        toolContext: {} as never,
+      });
+      expect(badTime).toMatchObject({ code: "INVALID_INPUT", retryable: false, operation: "calendar.list" });
+
+      const reversedRange = await byName("personal_calendar_list").runAsync({
+        args: { timeMin: "2026-11-30T12:00:00Z", timeMax: "2026-11-30T09:00:00Z" },
+        toolContext: {} as never,
+      });
+      expect(reversedRange).toMatchObject({ code: "INVALID_INPUT", retryable: false, operation: "calendar.list" });
+
+      const badMsgId = await byName("personal_gmail_get").runAsync({
+        args: { messageId: "from:alex@example.com unread" },
+        toolContext: {} as never,
+      });
+      expect(badMsgId).toMatchObject({ code: "INVALID_INPUT", retryable: false, operation: "gmail.get" });
+
+      const badMime = await byName("personal_docs_export").runAsync({
+        args: { documentId: "doc-1", mimeType: "application/pdf" },
+        toolContext: {} as never,
+      });
+      expect(badMime).toMatchObject({ code: "INVALID_INPUT", retryable: false, operation: "docs.export" });
+
+      expect(mocks.listCalendarEvents).not.toHaveBeenCalled();
+      expect(mocks.getGmailMessage).not.toHaveBeenCalled();
+      expect(mocks.exportDocument).not.toHaveBeenCalled();
+    });
+
+    it("returns structured error from proposal tools on GoogleAuthorizationError without aborting", async () => {
+      const { GoogleAuthorizationError } = await import("../google-api");
+      mocks.issueGoogleProposalCapability.mockRejectedValueOnce(new GoogleAuthorizationError("SCOPE_REQUIRED"));
+
+      const proposalTools = buildProposalTools({
+        userId: dummyUser.id,
+        conversationId: dummyConversation.id,
+        selectedLabels: ["personal"],
+      });
+      const sendEmailTool = proposalTools.find((t) => t.name === "personal_propose_send_email")!;
+
+      const res = await sendEmailTool.runAsync({
+        args: { to: "alice@example.com", subject: "Hi", body: "Hello" },
+        toolContext: {} as never,
+      });
+
+      expect(res).toMatchObject({
+        code: "SCOPE_REQUIRED",
+        account: "personal",
+        operation: "gmail.send",
+        retryable: false,
+      });
+      expect(mocks.createGoogleWriteApproval).not.toHaveBeenCalled();
+      expect(mocks.sendGmail).not.toHaveBeenCalled();
+    });
+
+    it("configures multi-account 'both' mode as read-only with same-turn invocation and recovery guidance", () => {
+      const { runner } = createRequestScopedRunner({
+        user: dummyUser,
+        conversation: dummyConversation,
+        selectedAccount: "both",
+        connectedLabels: ["personal", "work"],
+      });
+      const agent = runner.agent as unknown as { instruction: string; tools: Array<{ name: string }> };
+      const toolNames = agent.tools.map((t) => t.name);
+
+      expect(toolNames).toContain("personal_gmail_search");
+      expect(toolNames).toContain("work_gmail_search");
+      expect(toolNames.some((n) => n.includes("_propose_"))).toBe(false);
+      expect(agent.instruction).toContain("invoke those read tools together in the same turn");
+      expect(agent.instruction).toContain("retryable: false");
+    });
+
+    // ── RFC3339 calendar-date boundary validation ──
+
+    it("isValidRfc3339WithZone rejects impossible calendar dates and accepts valid timestamps", async () => {
+      const tools = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] });
+      const calendarList = tools.find((t) => t.name === "personal_calendar_list")!;
+
+      const expectInvalid = async (timeMin: string) => {
+        const res = await calendarList.runAsync({ args: { timeMin }, toolContext: {} as never });
+        expect(res, `expected INVALID_INPUT for timeMin=${timeMin}`).toMatchObject({ code: "INVALID_INPUT" });
+        expect(mocks.listCalendarEvents).not.toHaveBeenCalled();
+      };
+
+      const expectValid = async (timeMin: string) => {
+        mocks.listCalendarEvents.mockResolvedValueOnce({ items: [] });
+        const res = await calendarList.runAsync({ args: { timeMin }, toolContext: {} as never });
+        expect(res, `expected success for timeMin=${timeMin}`).toEqual({ events: [] });
+      };
+
+      // Impossible dates
+      await expectInvalid("2026-02-29T00:00:00Z");   // 2026 is not a leap year
+      await expectInvalid("2026-02-30T00:00:00Z");   // February never has 30 days
+      await expectInvalid("2026-02-31T00:00:00Z");   // February never has 31 days
+      await expectInvalid("2026-04-31T00:00:00Z");   // April has only 30 days
+
+      // Leap-year Feb 29 must be valid
+      await expectValid("2024-02-29T00:00:00Z");     // 2024 is a leap year
+
+      // Valid timezone offsets
+      await expectValid("2026-11-14T00:00:00+05:30");
+      await expectValid("2026-11-14T00:00:00-05:00");
+
+      // Valid fractional seconds
+      await expectValid("2026-11-14T10:30:00.123Z");
+      await expectValid("2026-11-14T10:30:00.999999Z");
+
+      // timeMin >= timeMax still rejected even when both dates are individually valid
+      mocks.listCalendarEvents.mockResolvedValue({ items: [] });
+      const reversed = await calendarList.runAsync({
+        args: { timeMin: "2026-11-30T12:00:00Z", timeMax: "2026-11-30T09:00:00Z" },
+        toolContext: {} as never,
+      });
+      expect(reversed).toMatchObject({ code: "INVALID_INPUT" });
+    });
+
+    // ── MIME body extraction ──
+
+    it("extractPlainTextBody: returns empty string when mimeType is missing", async () => {
+      mocks.getGmailMessage.mockResolvedValue({
+        id: "m-no-mime",
+        threadId: "t-no-mime",
+        snippet: "no mime",
+        payload: {
+          // No mimeType field — must NOT be treated as text/plain
+          body: { data: Buffer.from("secret body", "utf-8").toString("base64url") },
+          headers: [{ name: "Subject", value: "No MIME" }],
+        },
+      });
+      const getTool = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] })
+        .find((t) => t.name === "personal_gmail_get")!;
+      const result = await getTool.runAsync({ args: { messageId: "m-no-mime" }, toolContext: {} as never }) as Record<string, unknown>;
+      expect(result.body).toBeUndefined();
+      expect(result.snippet).toBe("no mime");
+    });
+
+    it("extractPlainTextBody: skips text/plain parts with a filename (inline attachment)", async () => {
+      mocks.getGmailMessage.mockResolvedValue({
+        id: "m-filename",
+        threadId: "t-filename",
+        snippet: "has filename",
+        payload: {
+          mimeType: "multipart/mixed",
+          headers: [{ name: "Subject", value: "With Attachment" }],
+          parts: [
+            {
+              mimeType: "text/plain",
+              filename: "notes.txt",    // ← must be excluded
+              body: { data: Buffer.from("attachment body", "utf-8").toString("base64url") },
+            },
+          ],
+        },
+      });
+      const getTool = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] })
+        .find((t) => t.name === "personal_gmail_get")!;
+      const result = await getTool.runAsync({ args: { messageId: "m-filename" }, toolContext: {} as never }) as Record<string, unknown>;
+      expect(result.body).toBeUndefined();
+    });
+
+    it("extractPlainTextBody: skips text/plain parts with Content-Disposition: attachment", async () => {
+      mocks.getGmailMessage.mockResolvedValue({
+        id: "m-cdisp",
+        threadId: "t-cdisp",
+        snippet: "content-disposition attachment",
+        payload: {
+          mimeType: "multipart/mixed",
+          headers: [{ name: "Subject", value: "Disposition Test" }],
+          parts: [
+            {
+              mimeType: "text/plain",
+              headers: [{ name: "Content-Disposition", value: "attachment; filename=\"file.txt\"" }],
+              body: { data: Buffer.from("should be excluded", "utf-8").toString("base64url") },
+            },
+          ],
+        },
+      });
+      const getTool = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] })
+        .find((t) => t.name === "personal_gmail_get")!;
+      const result = await getTool.runAsync({ args: { messageId: "m-cdisp" }, toolContext: {} as never }) as Record<string, unknown>;
+      expect(result.body).toBeUndefined();
+    });
+
+    it("extractPlainTextBody: traverses nested multipart/alternative to find text/plain", async () => {
+      const plainText = "This is the plain text body.";
+      mocks.getGmailMessage.mockResolvedValue({
+        id: "m-nested",
+        threadId: "t-nested",
+        snippet: "nested multipart",
+        payload: {
+          mimeType: "multipart/mixed",
+          headers: [{ name: "Subject", value: "Nested Multipart" }],
+          parts: [
+            {
+              mimeType: "multipart/alternative",
+              parts: [
+                {
+                  mimeType: "text/html",
+                  body: { data: Buffer.from("<p>HTML body</p>", "utf-8").toString("base64url") },
+                },
+                {
+                  mimeType: "text/plain",
+                  body: { data: Buffer.from(plainText, "utf-8").toString("base64url") },
+                },
+              ],
+            },
+          ],
+        },
+      });
+      const getTool = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] })
+        .find((t) => t.name === "personal_gmail_get")!;
+      const result = await getTool.runAsync({ args: { messageId: "m-nested" }, toolContext: {} as never }) as Record<string, unknown>;
+      expect(result.body).toBe(plainText);
+    });
+
+    it("extractPlainTextBody: returns empty string for HTML-only messages", async () => {
+      mocks.getGmailMessage.mockResolvedValue({
+        id: "m-html-only",
+        threadId: "t-html-only",
+        snippet: "html only",
+        payload: {
+          mimeType: "text/html",
+          headers: [{ name: "Subject", value: "HTML Only" }],
+          body: { data: Buffer.from("<p>Only HTML here</p>", "utf-8").toString("base64url") },
+        },
+      });
+      const getTool = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] })
+        .find((t) => t.name === "personal_gmail_get")!;
+      const result = await getTool.runAsync({ args: { messageId: "m-html-only" }, toolContext: {} as never }) as Record<string, unknown>;
+      expect(result.body).toBeUndefined();
+    });
+
+    it("extractPlainTextBody: extracts body from a normal text/plain message and enforces 4000-char limit", async () => {
+      const longBody = "X".repeat(5000);
+      mocks.getGmailMessage.mockResolvedValue({
+        id: "m-plain",
+        threadId: "t-plain",
+        snippet: "plain text",
+        payload: {
+          mimeType: "text/plain",
+          headers: [{ name: "Subject", value: "Plain" }],
+          body: { data: Buffer.from(longBody, "utf-8").toString("base64url") },
+        },
+      });
+      const getTool = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] })
+        .find((t) => t.name === "personal_gmail_get")!;
+      const result = await getTool.runAsync({ args: { messageId: "m-plain" }, toolContext: {} as never }) as Record<string, unknown>;
+      expect(typeof result.body).toBe("string");
+      expect((result.body as string).length).toBe(4000);
+    });
+
+    // ── Gmail metadata hydration concurrency cap ──
+
+    it("caps Gmail metadata hydration concurrency at GMAIL_METADATA_CONCURRENCY (5)", async () => {
+      const NUM_MESSAGES = 10;
+      mocks.searchGmail.mockResolvedValue({
+        messages: Array.from({ length: NUM_MESSAGES }, (_, i) => ({ id: `m${i}`, threadId: `t${i}` })),
+      });
+
+      let activeCount = 0;
+      let maxObservedConcurrency = 0;
+
+      mocks.getGmailMessageMetadata.mockImplementation(async (_userId: unknown, _label: unknown, id: unknown) => {
+        activeCount++;
+        maxObservedConcurrency = Math.max(maxObservedConcurrency, activeCount);
+        // Small async yield to let other workers start
+        await Promise.resolve();
+        activeCount--;
+        return {
+          id,
+          threadId: `t-${id}`,
+          snippet: `snippet for ${id}`,
+          payload: { headers: [{ name: "Subject", value: `Subject for ${id}` }] },
+        };
+      });
+
+      const searchTool = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] })
+        .find((t) => t.name === "personal_gmail_search")!;
+      await searchTool.runAsync({ args: { query: "test", maxResults: NUM_MESSAGES }, toolContext: {} as never });
+
+      expect(mocks.getGmailMessageMetadata).toHaveBeenCalledTimes(NUM_MESSAGES);
+      expect(maxObservedConcurrency).toBeLessThanOrEqual(5);
+    });
+
+    // ── Result ordering with partial metadata failures ──
+
+    it("preserves original message order after partial metadata hydration failures", async () => {
+      mocks.searchGmail.mockResolvedValue({
+        messages: [
+          { id: "m1", threadId: "t1" },
+          { id: "m2", threadId: "t2" },
+          { id: "m3", threadId: "t3" },
+          { id: "m4", threadId: "t4" },
+        ],
+      });
+
+      mocks.getGmailMessageMetadata
+        .mockResolvedValueOnce({ id: "m1", threadId: "t1", snippet: "s1", payload: { headers: [{ name: "Subject", value: "Sub1" }] } })
+        .mockRejectedValueOnce(new Error("Transient 404 for m2"))  // falls back gracefully
+        .mockResolvedValueOnce({ id: "m3", threadId: "t3", snippet: "s3", payload: { headers: [{ name: "Subject", value: "Sub3" }] } })
+        .mockResolvedValueOnce({ id: "m4", threadId: "t4", snippet: "s4", payload: { headers: [{ name: "Subject", value: "Sub4" }] } });
+
+      const searchTool = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] })
+        .find((t) => t.name === "personal_gmail_search")!;
+      const result = await searchTool.runAsync({ args: { query: "order test" }, toolContext: {} as never }) as { messages: Array<Record<string, unknown>> };
+
+      expect(result.messages).toHaveLength(4);
+      // m1 and m3 and m4 get metadata; m2 falls back to original list item
+      expect(result.messages[0].id).toBe("m1");
+      expect(result.messages[0].subject).toBe("Sub1");
+      expect(result.messages[1].id).toBe("m2");
+      expect(result.messages[1].subject).toBeUndefined();  // fallback — no subject from metadata
+      expect(result.messages[2].id).toBe("m3");
+      expect(result.messages[2].subject).toBe("Sub3");
+      expect(result.messages[3].id).toBe("m4");
+      expect(result.messages[3].subject).toBe("Sub4");
+    });
+
+    it("re-throws GoogleAuthorizationError from metadata hydration without swallowing it", async () => {
+      const { GoogleAuthorizationError } = await import("../google-api");
+      mocks.searchGmail.mockResolvedValue({
+        messages: [{ id: "m1", threadId: "t1" }, { id: "m2", threadId: "t2" }],
+      });
+      mocks.getGmailMessageMetadata
+        .mockResolvedValueOnce({ id: "m1", snippet: "ok", payload: { headers: [] } })
+        .mockRejectedValueOnce(new GoogleAuthorizationError("RECONNECT_REQUIRED"));
+
+      const searchTool = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] })
+        .find((t) => t.name === "personal_gmail_search")!;
+      // The auth error must surface as a ReadToolErrorResult (caught by executeWithReadCapability)
+      const result = await searchTool.runAsync({ args: { query: "auth test" }, toolContext: {} as never });
+      expect(result).toMatchObject({ code: "RECONNECT_REQUIRED", account: "personal", operation: "gmail.search" });
+    });
+
+    it("re-throws GoogleApiError UPSTREAM_PERMISSION from metadata hydration", async () => {
+      const { GoogleApiError } = await import("../google-api");
+      mocks.searchGmail.mockResolvedValue({
+        messages: [{ id: "m1", threadId: "t1" }, { id: "m2", threadId: "t2" }],
+      });
+      mocks.getGmailMessageMetadata
+        .mockResolvedValueOnce({ id: "m1", snippet: "ok", payload: { headers: [] } })
+        .mockRejectedValueOnce(new GoogleApiError({ category: "UPSTREAM_PERMISSION", status: 403, retryable: false, mayHaveExecuted: false }));
+
+      const searchTool = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] })
+        .find((t) => t.name === "personal_gmail_search")!;
+      const result = await searchTool.runAsync({ args: { query: "perm test" }, toolContext: {} as never });
+      expect(result).toMatchObject({ code: "GOOGLE_API_ERROR", category: "UPSTREAM_PERMISSION", account: "personal" });
+    });
+
+    // ── Docs auto mode edge cases ──
+
+    it("docs.search auto mode: returns exact results without calling partial search", async () => {
+      mocks.searchDocuments.mockResolvedValueOnce({
+        files: [{ id: "doc-exact", name: "Budget 2026", mimeType: "application/vnd.google-apps.document" }],
+      });
+
+      const docsSearch = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] })
+        .find((t) => t.name === "personal_docs_search")!;
+      const result = await docsSearch.runAsync({ args: { name: "Budget 2026" }, toolContext: {} as never }) as { files: unknown[]; matchModeUsed: string };
+
+      expect(mocks.searchDocuments).toHaveBeenCalledTimes(1);
+      expect(mocks.searchDocuments).toHaveBeenCalledWith(dummyUser.id, "personal", "Budget 2026", "exact", undefined, "acct-uuid-1");
+      expect(result.matchModeUsed).toBe("exact");
+      expect(result.files).toHaveLength(1);
+    });
+
+    it("docs.search auto mode: passes pageToken to exact leg and skips partial leg", async () => {
+      mocks.searchDocuments.mockResolvedValueOnce({
+        files: [{ id: "doc-page", name: "Budget 2026", mimeType: "application/vnd.google-apps.document" }],
+        nextPageToken: "next-123",
+      });
+
+      const docsSearch = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] })
+        .find((t) => t.name === "personal_docs_search")!;
+      const result = await docsSearch.runAsync({
+        args: { name: "Budget 2026", pageToken: "next-123" },
+        toolContext: {} as never,
+      }) as { files: unknown[]; matchModeUsed: string; nextPageToken?: string };
+
+      expect(mocks.searchDocuments).toHaveBeenCalledTimes(1);
+      expect(mocks.searchDocuments).toHaveBeenCalledWith(dummyUser.id, "personal", "Budget 2026", "exact", "next-123", "acct-uuid-1");
+      expect(result.matchModeUsed).toBe("exact");
+      expect(result.nextPageToken).toBe("next-123");
+    });
+
+    it("docs.search auto mode: surfaces errors from exact search leg", async () => {
+      const { GoogleApiError } = await import("../google-api");
+      mocks.issueGoogleCapability.mockResolvedValue("mock-capability-jwt");
+      mocks.verifyGoogleCapability.mockRejectedValueOnce(
+        new GoogleApiError({ category: "UPSTREAM_PERMISSION", status: 403, retryable: false, mayHaveExecuted: false })
+      );
+
+      const docsSearch = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] })
+        .find((t) => t.name === "personal_docs_search")!;
+      const result = await docsSearch.runAsync({ args: { name: "Budget 2026" }, toolContext: {} as never });
+      expect(result).toMatchObject({ code: "GOOGLE_API_ERROR", category: "UPSTREAM_PERMISSION" });
+    });
+
+    // ── Calendar ID defaulting to 'primary' ──
+
+    it("calendar.list defaults calendarId to 'primary' when omitted or empty", async () => {
+      mocks.listCalendarEvents.mockResolvedValue({ items: [] });
+      const calList = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] })
+        .find((t) => t.name === "personal_calendar_list")!;
+
+      await calList.runAsync({ args: {}, toolContext: {} as never });
+      expect(mocks.listCalendarEvents).toHaveBeenCalledWith(dummyUser.id, "personal", "primary", undefined, undefined, "acct-uuid-1");
+
+      mocks.listCalendarEvents.mockResolvedValue({ items: [] });
+      await calList.runAsync({ args: { calendarId: "   " }, toolContext: {} as never });
+      expect(mocks.listCalendarEvents).toHaveBeenLastCalledWith(dummyUser.id, "personal", "primary", undefined, undefined, "acct-uuid-1");
+    });
+
+    it("calendar.get defaults calendarId to 'primary' when omitted or empty", async () => {
+      mocks.getCalendarEvent.mockResolvedValue({ id: "ev1", summary: "Meeting" });
+      const calGet = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] })
+        .find((t) => t.name === "personal_calendar_get")!;
+
+      await calGet.runAsync({ args: { eventId: "ev1" }, toolContext: {} as never });
+      expect(mocks.getCalendarEvent).toHaveBeenCalledWith(dummyUser.id, "personal", "ev1", "primary", "acct-uuid-1");
+
+      mocks.getCalendarEvent.mockResolvedValue({ id: "ev1", summary: "Meeting" });
+      await calGet.runAsync({ args: { eventId: "ev1", calendarId: "" }, toolContext: {} as never });
+      expect(mocks.getCalendarEvent).toHaveBeenLastCalledWith(dummyUser.id, "personal", "ev1", "primary", "acct-uuid-1");
+    });
+
+    it("calendar event proposal defaults calendarId to 'primary' when omitted", async () => {
+      mocks.createGoogleWriteApproval.mockResolvedValue({ approvalId: "appr-cal", expiresAt: "2026-11-30T00:00:00Z" });
+      const { createTrustedTimeContext } = await import("../trusted-time");
+      const trustedTime = createTrustedTimeContext("UTC", () => new Date("2026-11-29T12:00:00Z"));
+      const calTool = buildProposalTools({
+        userId: dummyUser.id,
+        conversationId: dummyConversation.id,
+        selectedLabels: ["personal"],
+        trustedTime,
+      }).find((t) => t.name === "personal_propose_create_calendar_event")!;
+
+      await calTool.runAsync({ args: { summary: "Standup", date: "2026-11-30", time: "09:00" }, toolContext: {} as never });
+      expect(mocks.createGoogleWriteApproval).toHaveBeenCalledWith(expect.objectContaining({
+        payload: expect.objectContaining({ calendarId: "primary" }),
+      }));
+    });
+
+    // ── GoogleAuthorizationError recovery for calendar.create, docs.create, docs.insert ──
+
+    it("proposal tool for calendar.create surfaces RECONNECT_REQUIRED as structured error", async () => {
+      const { GoogleAuthorizationError } = await import("../google-api");
+      mocks.issueGoogleProposalCapability.mockRejectedValueOnce(new GoogleAuthorizationError("RECONNECT_REQUIRED"));
+      const { createTrustedTimeContext } = await import("../trusted-time");
+      const trustedTime = createTrustedTimeContext("UTC", () => new Date("2026-11-29T12:00:00Z"));
+      const calTool = buildProposalTools({
+        userId: dummyUser.id,
+        conversationId: dummyConversation.id,
+        selectedLabels: ["personal"],
+        trustedTime,
+      }).find((t) => t.name === "personal_propose_create_calendar_event")!;
+
+      const res = await calTool.runAsync({ args: { summary: "Standup", date: "2026-11-30", time: "09:00" }, toolContext: {} as never });
+      expect(res).toMatchObject({ code: "RECONNECT_REQUIRED", account: "personal", operation: "calendar.create", retryable: false });
+      expect(mocks.createCalendarEvent).not.toHaveBeenCalled();
+    });
+
+    it("proposal tool for docs.create surfaces RECONNECT_REQUIRED as structured error", async () => {
+      const { GoogleAuthorizationError } = await import("../google-api");
+      mocks.issueGoogleProposalCapability.mockRejectedValueOnce(new GoogleAuthorizationError("RECONNECT_REQUIRED"));
+      const docsTool = buildProposalTools({
+        userId: dummyUser.id,
+        conversationId: dummyConversation.id,
+        selectedLabels: ["personal"],
+      }).find((t) => t.name === "personal_propose_create_document")!;
+
+      const res = await docsTool.runAsync({ args: { title: "New Doc" }, toolContext: {} as never });
+      expect(res).toMatchObject({ code: "RECONNECT_REQUIRED", account: "personal", operation: "docs.create", retryable: false });
+      expect(mocks.createDocument).not.toHaveBeenCalled();
+    });
+
+    it("proposal tool for docs.insert surfaces RECONNECT_REQUIRED as structured error", async () => {
+      const { GoogleAuthorizationError } = await import("../google-api");
+      mocks.issueGoogleProposalCapability.mockRejectedValueOnce(new GoogleAuthorizationError("RECONNECT_REQUIRED"));
+      const insertTool = buildProposalTools({
+        userId: dummyUser.id,
+        conversationId: dummyConversation.id,
+        selectedLabels: ["personal"],
+      }).find((t) => t.name === "personal_propose_insert_document_text")!;
+
+      const res = await insertTool.runAsync({ args: { documentId: "doc-123", text: "Hello" }, toolContext: {} as never });
+      expect(res).toMatchObject({ code: "RECONNECT_REQUIRED", account: "personal", operation: "docs.insert", retryable: false });
+      expect(mocks.insertDocumentText).not.toHaveBeenCalled();
+    });
+
+    it("insert_document_text proposal rejects whitespace-containing documentId", async () => {
+      const insertTool = buildProposalTools({
+        userId: dummyUser.id,
+        conversationId: dummyConversation.id,
+        selectedLabels: ["personal"],
+      }).find((t) => t.name === "personal_propose_insert_document_text")!;
+
+      const result = await insertTool.runAsync({
+        args: { documentId: "doc id with spaces", text: "Hello" },
+        toolContext: {} as never,
+      }) as Record<string, unknown>;
+      expect(result.error).toMatch(/documentId/i);
+      expect(mocks.createGoogleWriteApproval).not.toHaveBeenCalled();
     });
   });
 });

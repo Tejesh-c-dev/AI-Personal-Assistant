@@ -3,6 +3,7 @@ import "server-only";
 import { FunctionTool } from "@google/adk";
 import { Type, type Schema } from "@google/genai";
 import {
+  GoogleAuthorizationError,
   issueGoogleProposalCapability,
   verifyGoogleProposalCapability,
   isValidRecipientAddress,
@@ -33,24 +34,43 @@ async function createApprovalForOperation(
   payload: unknown,
   displayDetails: Record<string, string>,
 ) {
-  const token = await issueGoogleProposalCapability(userId, label, operation, conversationId);
-  const verified = await verifyGoogleProposalCapability(token, operation);
-  const stored = await createGoogleWriteApproval({
-    userId: verified.userId,
-    conversationId: verified.conversationId,
-    label: verified.label,
-    googleAccountId: verified.accountId,
-    operation,
-    payload,
-    displayDetails,
-  });
+  try {
+    const token = await issueGoogleProposalCapability(userId, label, operation, conversationId);
+    const verified = await verifyGoogleProposalCapability(token, operation);
+    const stored = await createGoogleWriteApproval({
+      userId: verified.userId,
+      conversationId: verified.conversationId,
+      label: verified.label,
+      googleAccountId: verified.accountId,
+      operation,
+      payload,
+      displayDetails,
+    });
 
-  return {
-    approvalId: stored.approvalId,
-    expiresAt: stored.expiresAt,
-    confirmationInstruction: `To execute this write, the user must explicitly send: CONFIRM ${stored.approvalId}`,
-    status: "pending_confirmation",
-  };
+    return {
+      approvalId: stored.approvalId,
+      expiresAt: stored.expiresAt,
+      confirmationInstruction: `To execute this write, the user must explicitly send: CONFIRM ${stored.approvalId}`,
+      status: "pending_confirmation" as const,
+    };
+  } catch (error) {
+    if (error instanceof GoogleAuthorizationError) {
+      const message =
+        error.code === "RECONNECT_REQUIRED"
+          ? `The '${label}' Google account is unavailable and must be reconnected before proposing ${operation}.`
+          : error.code === "SCOPE_REQUIRED"
+          ? `The '${label}' Google account is missing the required permission for ${operation}.`
+          : error.message;
+      return {
+        error: message,
+        code: error.code,
+        account: label,
+        operation,
+        retryable: false as const,
+      };
+    }
+    throw error;
+  }
 }
 
 export function buildProposalTools(ctx: ProposalToolContext): FunctionTool[] {
@@ -112,6 +132,7 @@ export function buildProposalTools(ctx: ProposalToolContext): FunctionTool[] {
 
         const payload = { to, subject, body };
         const approval = await createApprovalForOperation(userId, label, conversationId, "gmail.send", payload, { to, subject, bodyPreview: body.slice(0, 300) });
+        if ("error" in approval) return approval;
 
         return {
           ...approval,
@@ -148,7 +169,7 @@ export function buildProposalTools(ctx: ProposalToolContext): FunctionTool[] {
           },
           timezone: { type: Type.STRING, description: "Optional explicitly named IANA timezone for this event." },
           durationMinutes: { type: Type.INTEGER, description: "Optional explicit event duration in minutes." },
-          kind: { type: Type.STRING, description: "Use alarm or reminder for short reminder requests; otherwise event." },
+          kind: { type: Type.STRING, enum: ["event", "alarm", "reminder"], description: "Use 'alarm' or 'reminder' for short reminder requests; otherwise 'event'." },
           description: {
             type: Type.STRING,
             description: "Optional event description.",
@@ -169,7 +190,7 @@ export function buildProposalTools(ctx: ProposalToolContext): FunctionTool[] {
         const durationMinutes = input.durationMinutes === undefined ? undefined : Number(input.durationMinutes);
         const kind = input.kind === "alarm" || input.kind === "reminder" ? input.kind : "event";
         const description = typeof input.description === "string" ? input.description.trim() : undefined;
-        const calendarId = String(input.calendarId ?? "primary");
+        const calendarId = typeof input.calendarId === "string" && input.calendarId.trim() ? input.calendarId.trim() : "primary";
 
         if (!summary || !date || !time) {
           return { error: "'summary', 'date', and 'time' are all required to propose a calendar event." };
@@ -189,6 +210,7 @@ export function buildProposalTools(ctx: ProposalToolContext): FunctionTool[] {
         const payload = { event: eventPayload, calendarId, referenceInstant: timing.referenceInstant, localStart: timing.localStart, localEnd: timing.localEnd, timezone: timing.timezone, durationMinutes: timing.durationMinutes, durationSource: timing.durationSource };
         const displayDetails = { summary, date: timing.localStart.slice(0, 10), start: timing.localStart, end: timing.localEnd, timezone: timing.timezone, durationMinutes: String(timing.durationMinutes), durationSource: timing.durationSource };
         const approval = await createApprovalForOperation(userId, label, conversationId, "calendar.create", payload, displayDetails);
+        if ("error" in approval) return approval;
 
         return {
           ...approval,
@@ -233,6 +255,7 @@ export function buildProposalTools(ctx: ProposalToolContext): FunctionTool[] {
 
         const payload = { title };
         const approval = await createApprovalForOperation(userId, label, conversationId, "docs.create", payload, { title });
+        if ("error" in approval) return approval;
 
         return {
           ...approval,
@@ -277,10 +300,14 @@ export function buildProposalTools(ctx: ProposalToolContext): FunctionTool[] {
         if (!documentId || !text) {
           return { error: "'documentId' and 'text' are required to propose inserting text." };
         }
+        if (/\s/.test(documentId)) {
+          return { error: "Invalid documentId format. Pass an exact Google Docs ID (no spaces); use Docs search to find a document by name." };
+        }
 
         const payload = { documentId, text };
         const displayDetails = { documentName: documentName || "Google document", textPreview: text.slice(0, 200) };
         const approval = await createApprovalForOperation(userId, label, conversationId, "docs.insert", payload, displayDetails);
+        if ("error" in approval) return approval;
 
         return {
           ...approval,

@@ -30,6 +30,9 @@ export function mapToolToActivityLabel(toolName: string): MappedActivity {
   if (normalized.endsWith("_calendar_get")) {
     return { label: "Retrieving Calendar event", category: "calendar" };
   }
+  if (normalized.endsWith("_docs_search")) {
+    return { label: "Searching Google Docs", category: "docs" };
+  }
   if (normalized.endsWith("_docs_get")) {
     return { label: "Reading Google Doc", category: "docs" };
   }

@@ -22,6 +22,10 @@ describe("activity-mapper", () => {
       label: "Retrieving Calendar event",
       category: "calendar",
     });
+    expect(mapToolToActivityLabel("personal_docs_search")).toEqual({
+      label: "Searching Google Docs",
+      category: "docs",
+    });
     expect(mapToolToActivityLabel("personal_docs_get")).toEqual({
       label: "Reading Google Doc",
       category: "docs",

@@ -1385,5 +1385,19 @@ describe("Google API broker", () => {
         vi.restoreAllMocks();
       }
     });
+
+    it("fetches Gmail message metadata with format=metadata and metadataHeaders", async () => {
+      mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-gmail-meta" }));
+      mocks.fetch
+        .mockResolvedValueOnce(tokenOk("tok-meta"))
+        .mockResolvedValueOnce(new Response(JSON.stringify({ id: "m1", threadId: "t1", snippet: "hi" }), { status: 200 }));
+
+      const result = await googleBroker.getGmailMessageMetadata("user-1", "personal", "m1");
+      expect(result).toEqual({ id: "m1", threadId: "t1", snippet: "hi" });
+      const apiUrl = new URL(String(mocks.fetch.mock.calls[1][0]));
+      expect(apiUrl.pathname).toBe("/gmail/v1/users/me/messages/m1");
+      expect(apiUrl.searchParams.get("format")).toBe("metadata");
+      expect(apiUrl.searchParams.getAll("metadataHeaders")).toEqual(["Subject", "From", "To", "Date"]);
+    });
   });
 });

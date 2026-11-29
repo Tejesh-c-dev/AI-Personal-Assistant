@@ -713,6 +713,14 @@ export const googleBroker = {
   },
   searchGmail(userId: string, label: GoogleAccountLabel, query: string, maxResults = 20, expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "gmail.search", googleUrl("gmail/v1/users/me/messages", { q: query, maxResults: String(Math.min(Math.max(maxResults, 1), 100)) }), "GET", undefined, expectedAccountId, signal); },
   getGmailMessage(userId: string, label: GoogleAccountLabel, messageId: string, expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "gmail.get", googleUrl(`gmail/v1/users/me/messages/${encodeURIComponent(messageId)}`, { format: "full" }), "GET", undefined, expectedAccountId, signal); },
+  getGmailMessageMetadata(userId: string, label: GoogleAccountLabel, messageId: string, expectedAccountId?: string, signal?: AbortSignal) {
+    const url = new URL(`https://www.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}`);
+    url.searchParams.set("format", "metadata");
+    for (const header of ["Subject", "From", "To", "Date"]) {
+      url.searchParams.append("metadataHeaders", header);
+    }
+    return apiRequest(userId, label, "gmail.search", url.toString(), "GET", undefined, expectedAccountId, signal);
+  },
   async sendGmail(userId: string, label: GoogleAccountLabel, input: { to: string; subject: string; body: string }, expectedAccountId?: string, signal?: AbortSignal) {
     validateGmailSendInput(input);
     const toHeader = formatMimeToHeader(input.to.trim());
