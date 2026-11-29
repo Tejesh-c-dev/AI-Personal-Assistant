@@ -26,6 +26,13 @@ vi.mock("../../../../lib/google-api", () => ({
       super(code);
     }
   },
+  GoogleInputValidationError: class GoogleInputValidationError extends Error {
+    public readonly code = "INVALID_INPUT" as const;
+    constructor(message: string) {
+      super(message);
+      this.name = "GoogleInputValidationError";
+    }
+  },
   googleBroker: { searchGmail: mocks.search, sendGmail: mocks.send },
   verifyAnyGoogleCapability: mocks.verifyAny,
   verifyGoogleProposalCapability: mocks.verifyProposal,
@@ -132,5 +139,61 @@ describe("POST /api/google/broker", () => {
       result: { approvalId: "approval-1" },
     });
     expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  // ── Defect 2: GoogleInputValidationError → HTTP 400, NOT 401/403 ──
+
+  it("returns HTTP 400 with INVALID_INPUT code when sendGmail throws GoogleInputValidationError", async () => {
+    const { GoogleInputValidationError } = await import("../../../../lib/google-api");
+    mocks.send.mockRejectedValueOnce(new GoogleInputValidationError("Recipient address contains illegal control characters."));
+    const response = await POST(
+      makeRequest(
+        { operation: "gmail.send", input: { to: "user@example.com\x00", subject: "Hi", body: "Body" } },
+        "Bearer signed-capability",
+      ),
+    );
+    expect(response.status).toBe(400);
+    const body = await response.json() as { code: string; error: string };
+    expect(body.code).toBe("INVALID_INPUT");
+    expect(body.error).toContain("control characters");
+    // Must NOT trigger reconnect paths
+    expect(response.status).not.toBe(401);
+    expect(response.status).not.toBe(403);
+  });
+
+  it("returns HTTP 400 for invalid propose action value", async () => {
+    const response = await POST(
+      makeRequest(
+        { action: "badaction", operation: "gmail.send", input: { to: "u@e.com", subject: "s", body: "b" } },
+        "Bearer signed-capability",
+      ),
+    );
+    expect(response.status).toBe(400);
+    const body = await response.json() as { code: string };
+    expect(body.code).toBe("INVALID_INPUT");
+  });
+
+  it("returns HTTP 400 for null input on propose action", async () => {
+    const response = await POST(
+      makeRequest(
+        { action: "propose", operation: "gmail.send", input: null },
+        "Bearer proposal-capability",
+      ),
+    );
+    expect(response.status).toBe(400);
+    const body = await response.json() as { code: string };
+    expect(body.code).toBe("INVALID_INPUT");
+    expect(mocks.createApproval).not.toHaveBeenCalled();
+  });
+
+  it("preserves HTTP 403 for RECONNECT_REQUIRED auth errors (not reclassified as 400)", async () => {
+    const { GoogleAuthorizationError } = await import("../../../../lib/google-api");
+    mocks.verifyAny.mockRejectedValueOnce(new GoogleAuthorizationError("RECONNECT_REQUIRED"));
+    const response = await POST(
+      makeRequest({ operation: "gmail.search", input: { query: "test" } }, "Bearer cap"),
+    );
+    expect(response.status).toBe(403);
+    const body = await response.json() as { code: string };
+    expect(body.code).toBe("RECONNECT_REQUIRED");
   });
 });

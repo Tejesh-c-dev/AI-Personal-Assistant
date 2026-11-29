@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { googleBroker, GoogleAuthorizationError, GOOGLE_OPERATIONS, verifyAnyGoogleCapability, verifyGoogleProposalCapability, type GoogleOperation } from "../../../../lib/google-api";
+import { googleBroker, GoogleAuthorizationError, GoogleInputValidationError, GOOGLE_OPERATIONS, verifyAnyGoogleCapability, verifyGoogleProposalCapability, type GoogleOperation } from "../../../../lib/google-api";
 import { createGoogleWriteApproval } from "../../../../lib/google-write-approvals";
 
 export async function POST(request: Request) {
@@ -16,13 +16,13 @@ export async function POST(request: Request) {
   if (typeof operation !== "string" || !GOOGLE_OPERATIONS.includes(operation as GoogleOperation)) return NextResponse.json({ error: "Invalid broker request." }, { status: 400 });
   try {
     if (action === "propose") {
-      if (!["gmail.send", "calendar.create", "docs.create", "docs.insert"].includes(operation)) throw new GoogleAuthorizationError("INVALID_REQUEST");
-      if (typeof input !== "object" || input === null || Array.isArray(input)) throw new GoogleAuthorizationError("INVALID_REQUEST");
+      if (!["gmail.send", "calendar.create", "docs.create", "docs.insert"].includes(operation)) throw new GoogleInputValidationError("Invalid operation for propose action.");
+      if (typeof input !== "object" || input === null || Array.isArray(input)) throw new GoogleInputValidationError("Input must be a non-null object.");
       const proposal = await verifyGoogleProposalCapability(capability, operation as GoogleOperation);
       const stored = await createGoogleWriteApproval({ userId: proposal.userId, conversationId: proposal.conversationId, label: proposal.label, googleAccountId: proposal.accountId, operation: operation as GoogleOperation, payload: input });
       return NextResponse.json({ result: { ...stored, confirmation: `Reply CONFIRM ${stored.approvalId} in a separate message to approve these exact details.` } }, { status: 201 });
     }
-    if (action !== "execute") throw new GoogleAuthorizationError("INVALID_REQUEST");
+    if (action !== "execute") throw new GoogleInputValidationError("Action must be 'execute' or 'propose'.");
     const { userId, label, accountId } = await verifyAnyGoogleCapability(capability, operation as GoogleOperation, input);
     let result: unknown;
     const data = input && typeof input === "object" && !Array.isArray(input) ? input as Record<string, unknown> : {};
@@ -40,6 +40,9 @@ export async function POST(request: Request) {
     }
     return NextResponse.json({ result });
   } catch (error) {
+    if (error instanceof GoogleInputValidationError) {
+      return NextResponse.json({ error: error.message, code: error.code }, { status: 400 });
+    }
     if (error instanceof GoogleAuthorizationError) {
       const status = error.code === "RECONNECT_REQUIRED" || error.code === "SCOPE_REQUIRED" ? 403 : error.code === "CONFIRMATION_REQUIRED" ? 409 : 401;
       return NextResponse.json({ error: error.message, code: error.code }, { status });

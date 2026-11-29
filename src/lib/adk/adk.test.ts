@@ -57,36 +57,40 @@ vi.mock("../auth", () => ({
   },
 }));
 
-vi.mock("../google-api", () => ({
-  GOOGLE_OPERATIONS: [
-    "gmail.search", "gmail.get", "gmail.send",
-    "calendar.list", "calendar.get", "calendar.create",
-    "docs.search", "docs.get", "docs.create", "docs.insert", "docs.export",
-  ],
-  GoogleAuthorizationError: class GoogleAuthorizationError extends Error {
-    constructor(public code: string) {
-      super(code);
-      this.name = "GoogleAuthorizationError";
-    }
-  },
-  googleBroker: {
-    searchGmail: mocks.searchGmail,
-    searchDocuments: mocks.searchDocuments,
-    getGmailMessage: mocks.getGmailMessage,
-    sendGmail: mocks.sendGmail,
-    listCalendarEvents: mocks.listCalendarEvents,
-    getCalendarEvent: mocks.getCalendarEvent,
-    createCalendarEvent: mocks.createCalendarEvent,
-    getDocument: mocks.getDocument,
-    createDocument: mocks.createDocument,
-    insertDocumentText: mocks.insertDocumentText,
-    exportDocument: mocks.exportDocument,
-  },
-  issueGoogleCapability: mocks.issueGoogleCapability,
-  issueGoogleProposalCapability: mocks.issueGoogleProposalCapability,
-  verifyGoogleCapability: mocks.verifyGoogleCapability,
-  verifyGoogleProposalCapability: mocks.verifyGoogleProposalCapability,
-}));
+vi.mock("../google-api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../google-api")>();
+  return {
+    ...actual,
+    GOOGLE_OPERATIONS: [
+      "gmail.search", "gmail.get", "gmail.send",
+      "calendar.list", "calendar.get", "calendar.create",
+      "docs.search", "docs.get", "docs.create", "docs.insert", "docs.export",
+    ],
+    GoogleAuthorizationError: class GoogleAuthorizationError extends Error {
+      constructor(public code: string) {
+        super(code);
+        this.name = "GoogleAuthorizationError";
+      }
+    },
+    googleBroker: {
+      searchGmail: mocks.searchGmail,
+      searchDocuments: mocks.searchDocuments,
+      getGmailMessage: mocks.getGmailMessage,
+      sendGmail: mocks.sendGmail,
+      listCalendarEvents: mocks.listCalendarEvents,
+      getCalendarEvent: mocks.getCalendarEvent,
+      createCalendarEvent: mocks.createCalendarEvent,
+      getDocument: mocks.getDocument,
+      createDocument: mocks.createDocument,
+      insertDocumentText: mocks.insertDocumentText,
+      exportDocument: mocks.exportDocument,
+    },
+    issueGoogleCapability: mocks.issueGoogleCapability,
+    issueGoogleProposalCapability: mocks.issueGoogleProposalCapability,
+    verifyGoogleCapability: mocks.verifyGoogleCapability,
+    verifyGoogleProposalCapability: mocks.verifyGoogleProposalCapability,
+  };
+});
 
 vi.mock("../google-write-approvals", () => ({
   createGoogleWriteApproval: mocks.createGoogleWriteApproval,
@@ -392,6 +396,150 @@ describe("ADK Integration & Security Suite", () => {
 
       expect(result.approvalId).toBe("appr-uuid-1");
       expect(result.status).toBe("pending_confirmation");
+    });
+
+    it("rejects ASCII control characters in propose_send_email recipient or subject without creating write approval", async () => {
+      const proposalTools = buildProposalTools({
+        userId: dummyUser.id,
+        conversationId: dummyConversation.id,
+        selectedLabels: ["personal"],
+      });
+      const sendEmailTool = proposalTools.find((t) => t.name === "personal_propose_send_email")!;
+      expect(sendEmailTool).toBeDefined();
+
+      const CTRL_ERR = "Recipient and subject must not contain ASCII control characters (NUL, CR, LF, TAB, DEL, or other control characters).";
+
+      // CR+LF in recipient (original CRLF injection)
+      const crlfRecipientResult = (await sendEmailTool.runAsync({
+        args: {
+          to: "friend@example.com\r\nBcc: evil@example.com",
+          subject: "Lunch?",
+          body: "Hello",
+        },
+        toolContext: {} as never,
+      })) as Record<string, unknown>;
+
+      expect(crlfRecipientResult).toEqual({ error: CTRL_ERR });
+      expect(mocks.createGoogleWriteApproval).not.toHaveBeenCalled();
+
+      // LF in subject (original CRLF injection)
+      const crlfSubjectResult = (await sendEmailTool.runAsync({
+        args: {
+          to: "friend@example.com",
+          subject: "Lunch?\nBcc: evil@example.com",
+          body: "Hello",
+        },
+        toolContext: {} as never,
+      })) as Record<string, unknown>;
+
+      expect(crlfSubjectResult).toEqual({ error: CTRL_ERR });
+      expect(mocks.createGoogleWriteApproval).not.toHaveBeenCalled();
+
+      // NUL in recipient (Defect 3: other control chars)
+      const nulResult = (await sendEmailTool.runAsync({
+        args: { to: "friend@example.com\x00", subject: "Hello", body: "Body" },
+        toolContext: {} as never,
+      })) as Record<string, unknown>;
+      expect(nulResult).toEqual({ error: CTRL_ERR });
+      expect(mocks.createGoogleWriteApproval).not.toHaveBeenCalled();
+
+      // TAB in subject (Defect 3: tab is explicitly rejected)
+      const tabResult = (await sendEmailTool.runAsync({
+        args: { to: "friend@example.com", subject: "Subject\twith-tab", body: "Body" },
+        toolContext: {} as never,
+      })) as Record<string, unknown>;
+      expect(tabResult).toEqual({ error: CTRL_ERR });
+      expect(mocks.createGoogleWriteApproval).not.toHaveBeenCalled();
+
+      // DEL in recipient (Defect 3: DEL 0x7F)
+      const delResult = (await sendEmailTool.runAsync({
+        args: { to: "friend@example.com\x7F", subject: "Hello", body: "Body" },
+        toolContext: {} as never,
+      })) as Record<string, unknown>;
+      expect(delResult).toEqual({ error: CTRL_ERR });
+      expect(mocks.createGoogleWriteApproval).not.toHaveBeenCalled();
+    });
+
+    it("rejects malformed recipient addresses in propose_send_email without creating write approval", async () => {
+      const proposalTools = buildProposalTools({
+        userId: dummyUser.id,
+        conversationId: dummyConversation.id,
+        selectedLabels: ["personal"],
+      });
+      const sendEmailTool = proposalTools.find((t) => t.name === "personal_propose_send_email")!;
+
+      const invalidAddresses = ["not-an-email", "@example.com", "user@", "user @example.com", "user@example..com"];
+      for (const to of invalidAddresses) {
+        const result = (await sendEmailTool.runAsync({
+          args: {
+            to,
+            subject: "Subject",
+            body: "Body",
+          },
+          toolContext: {} as never,
+        })) as Record<string, unknown>;
+
+        expect(result).toEqual({
+          error: "Invalid recipient email address format.",
+        });
+        expect(mocks.createGoogleWriteApproval).not.toHaveBeenCalled();
+      }
+    });
+
+    it("handles Unicode subjects in propose_send_email preserving readable text in approval", async () => {
+      mocks.issueGoogleProposalCapability.mockResolvedValueOnce("mock-proposal-jwt");
+      mocks.verifyGoogleProposalCapability.mockResolvedValueOnce({
+        userId: dummyUser.id,
+        conversationId: dummyConversation.id,
+        label: "personal",
+        accountId: "acct-uuid-1",
+      });
+      mocks.createGoogleWriteApproval.mockResolvedValueOnce({
+        approvalId: "appr-unicode-1",
+        expiresAt: "2026-11-13T18:00:00.000Z",
+      });
+
+      const proposalTools = buildProposalTools({
+        userId: dummyUser.id,
+        conversationId: dummyConversation.id,
+        selectedLabels: ["personal"],
+      });
+      const sendEmailTool = proposalTools.find((t) => t.name === "personal_propose_send_email")!;
+
+      const result = (await sendEmailTool.runAsync({
+        args: {
+          to: "friend@example.com",
+          subject: "こんにちは 🚀 Project Update",
+          body: "Here is the project update.",
+        },
+        toolContext: {} as never,
+      })) as Record<string, unknown>;
+
+      expect(mocks.createGoogleWriteApproval).toHaveBeenCalledWith({
+        userId: dummyUser.id,
+        conversationId: dummyConversation.id,
+        label: "personal",
+        googleAccountId: "acct-uuid-1",
+        operation: "gmail.send",
+        payload: {
+          to: "friend@example.com",
+          subject: "こんにちは 🚀 Project Update",
+          body: "Here is the project update.",
+        },
+        displayDetails: {
+          to: "friend@example.com",
+          subject: "こんにちは 🚀 Project Update",
+          bodyPreview: "Here is the project update.",
+        },
+      });
+
+      expect(result).toMatchObject({
+        approvalId: "appr-unicode-1",
+        status: "pending_confirmation",
+        proposedEmail: {
+          subject: "こんにちは 🚀 Project Update",
+        },
+      });
     });
 
     it("resolves local calendar times before approval and creates no approval for invalid DST times", async () => {
@@ -731,6 +879,43 @@ describe("ADK Integration & Security Suite", () => {
           selectedAccount: "personal",
         }),
       ).rejects.toThrow("This approval has expired, already been used, or does not exist");
+    });
+
+    it("rethrows GoogleInputValidationError as 'failed' (not 'uncertain') and does not mask it as CONFIRMATION_EXECUTION_FAILED", async () => {
+      // The mocked sendGmail throws GoogleInputValidationError (simulating real validation
+      // that rejects a stored payload containing a control character).
+      const badPayload = { to: "user@example.com\x00", subject: "Hello", body: "Body" };
+      const { GoogleInputValidationError: GIVErr } = await import("../google-api");
+      mocks.sendGmail.mockRejectedValueOnce(new GIVErr("Recipient address contains illegal control characters."));
+
+      mocks.select.mockReturnValueOnce({
+        from: () => ({ where: () => ({ limit: () => Promise.resolve([{
+          id: validApprovalId,
+          userId: dummyUser.id,
+          conversationId: dummyConversation.id,
+          accountLabel: "personal",
+          googleAccountId: "acct-uuid-1",
+          operation: "gmail.send",
+          payload: JSON.stringify(badPayload),
+          expiresAt: new Date(Date.now() + 60_000),
+          consumedAt: null,
+        }]) }) }),
+      });
+      mocks.consumeGoogleWriteApproval.mockResolvedValueOnce({
+        label: "personal", accountId: "acct-uuid-1", operation: "gmail.send", payload: badPayload,
+      });
+
+      const err = await handleConfirmation({
+        approvalId: validApprovalId,
+        user: dummyUser,
+        conversation: dummyConversation,
+        selectedAccount: "personal",
+      }).catch((e: unknown) => e);
+
+      // Must rethrow as GoogleInputValidationError with INVALID_INPUT code, NOT CONFIRMATION_EXECUTION_FAILED
+      expect(err).toBeInstanceOf(GIVErr);
+      expect((err as InstanceType<typeof GIVErr>).code).toBe("INVALID_INPUT");
+      expect(mocks.sendGmail).toHaveBeenCalledOnce();
     });
   });
 

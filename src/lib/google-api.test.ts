@@ -6,7 +6,7 @@ vi.mock("./auth", () => ({ findGoogleAccount: mocks.findGoogleAccount, markGoogl
 vi.mock("./google-token-crypto", () => ({ decryptGoogleRefreshToken: mocks.decrypt }));
 vi.mock("./db", () => ({ getDatabase: () => ({ insert: () => ({ values: mocks.insertValues }), update: () => ({ set: () => ({ where: () => ({ returning: mocks.returning }) }) }) }) }));
 
-import { GoogleAuthorizationError, googleBroker, googleReadBroker, issueGoogleCapability, issueGoogleProposalCapability, verifyGoogleCapability, verifyGoogleProposalCapability } from "./google-api";
+import { GoogleAuthorizationError, GoogleInputValidationError, encodeMimeSubject, encodeMimeHeaderWords, hasAsciiControlChars, isValidRecipientAddress, googleBroker, googleReadBroker, issueGoogleCapability, issueGoogleProposalCapability, verifyGoogleCapability, verifyGoogleProposalCapability } from "./google-api";
 
 const lastFetchCall = () => {
   const apiCall = mocks.fetch.mock.calls.at(-1);
@@ -179,5 +179,339 @@ describe("Google API broker", () => {
     await expect(googleBroker.searchDocuments("user-1", "personal", "budget", "exact", undefined, "account-1"))
       .rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
     expect(mocks.fetch).not.toHaveBeenCalled();
+  });
+
+  describe("sendGmail MIME hardening", () => {
+    beforeEach(() => {
+      mocks.fetch.mockImplementation((url: string | URL) => {
+        const urlStr = String(url);
+        if (urlStr.includes("oauth2.googleapis.com/token")) {
+          return Promise.resolve(new Response(JSON.stringify({ access_token: "access-secret", expires_in: 3600 }), { status: 200 }));
+        }
+        return Promise.resolve(new Response(JSON.stringify({ id: "msg-123" }), { status: 200 }));
+      });
+    });
+
+    it("successfully sends normal email with ASCII subject and builds standard MIME message", async () => {
+      const result = await googleBroker.sendGmail("user-1", "personal", {
+        to: "alice@example.com",
+        subject: "Meeting Tomorrow",
+        body: "Hello Alice,\r\nLooking forward to catching up.",
+      });
+
+      expect(result).toEqual({ id: "msg-123" });
+      const apiCall = lastFetchCall();
+      expect(String(apiCall[0])).toBe("https://www.googleapis.com/gmail/v1/users/me/messages/send");
+      expect(apiCall[1].method).toBe("POST");
+
+      const parsedPayload = JSON.parse(apiCall[1].body);
+      const mime = Buffer.from(parsedPayload.raw, "base64url").toString("utf-8");
+      expect(mime).toContain("To: alice@example.com\r\n");
+      expect(mime).toContain("Subject: Meeting Tomorrow\r\n");
+      expect(mime).toContain("MIME-Version: 1.0\r\n");
+      expect(mime).toContain("Content-Type: text/plain; charset=UTF-8\r\n\r\n");
+      expect(mime).toContain("Hello Alice,\r\nLooking forward to catching up.");
+    });
+
+    // ── Defect 2: Input validation must throw GoogleInputValidationError, not GoogleAuthorizationError ──
+
+    it("rejects CR/LF/NUL/TAB and other ASCII control characters in recipient — throws INVALID_INPUT not INVALID_REQUEST", async () => {
+      mocks.fetch.mockClear();
+      const controlCharCases = [
+        // CR and LF (original injection vectors)
+        "victim@example.com\r\nBcc: evil@example.com",
+        "victim@example.com\nBcc: evil@example.com",
+        "victim@example.com\rBcc: evil@example.com",
+        "victim@example.com\r\n",
+        "\nuser@example.com",
+        // Defect 3: other ASCII control characters
+        "user@example.com\x00",           // NUL
+        "\x09user@example.com",           // TAB
+        "user@example.com\x0B",           // VT
+        "user@example.com\x1F",           // US
+        "user@example.com\x7F",           // DEL
+        // Control char in display name
+        "Bad\x01Name <user@example.com>",
+      ];
+
+      for (const to of controlCharCases) {
+        const err = await googleBroker.sendGmail("user-1", "personal", {
+          to,
+          subject: "Normal Subject",
+          body: "Normal Body",
+        }).catch((e: unknown) => e);
+        expect(err, `expected GoogleInputValidationError for to=${JSON.stringify(to)}`).toBeInstanceOf(GoogleInputValidationError);
+        expect((err as GoogleInputValidationError).code).toBe("INVALID_INPUT");
+      }
+      expect(mocks.fetch).not.toHaveBeenCalled();
+    });
+
+    it("rejects CR/LF/NUL/TAB and other ASCII control characters in subject — throws INVALID_INPUT not INVALID_REQUEST", async () => {
+      mocks.fetch.mockClear();
+      const controlCharCases = [
+        "Normal Subject\r\nBcc: evil@example.com",
+        "Normal Subject\nInjected-Header: evil",
+        "Normal Subject\rInjected-Header: evil",
+        "Subject\r\n\r\nInjected Body",
+        // Defect 3: other ASCII control characters
+        "Subject\x00with-nul",            // NUL
+        "Subject\x09with-tab",            // TAB
+        "Subject\x0B",                    // VT
+        "Subject\x1F",                    // US
+        "Subject\x7F",                    // DEL
+      ];
+
+      for (const subject of controlCharCases) {
+        const err = await googleBroker.sendGmail("user-1", "personal", {
+          to: "victim@example.com",
+          subject,
+          body: "Normal Body",
+        }).catch((e: unknown) => e);
+        expect(err, `expected GoogleInputValidationError for subject=${JSON.stringify(subject)}`).toBeInstanceOf(GoogleInputValidationError);
+        expect((err as GoogleInputValidationError).code).toBe("INVALID_INPUT");
+      }
+      expect(mocks.fetch).not.toHaveBeenCalled();
+    });
+
+    it("rejects malformed recipient addresses — throws INVALID_INPUT not INVALID_REQUEST", async () => {
+      mocks.fetch.mockClear();
+      const malformedAddresses = [
+        "not-an-email",
+        "@example.com",
+        "user@",
+        "user@example",
+        "user@.com",
+        "user@example..com",
+        "user @example.com",
+        "user@example .com",
+        "",
+        "   ",
+        "user@example.com,",
+        ",user@example.com",
+        "user@example.com,,other@example.com",
+        "John <john@example.com",
+        "john@example.com>",
+        "<invalid-no-at>",
+      ];
+
+      for (const to of malformedAddresses) {
+        const err = await googleBroker.sendGmail("user-1", "personal", {
+          to,
+          subject: "Normal Subject",
+          body: "Normal Body",
+        }).catch((e: unknown) => e);
+        expect(err, `expected GoogleInputValidationError for to=${JSON.stringify(to)}`).toBeInstanceOf(GoogleInputValidationError);
+        expect((err as GoogleInputValidationError).code).toBe("INVALID_INPUT");
+      }
+      expect(mocks.fetch).not.toHaveBeenCalled();
+    });
+
+    it("accepts valid address formats including display names and multiple recipients", async () => {
+      const validRecipients = [
+        "User <user@example.com>",
+        "\"Doe, Jane\" <jane.doe@example.com>",
+        "user1@example.com, user2@example.com",
+        "First <first@example.com>, Second <second@example.com>",
+        "user+tag@sub.domain.org",
+      ];
+
+      for (const to of validRecipients) {
+        await expect(
+          googleBroker.sendGmail("user-1", "personal", {
+            to,
+            subject: "Valid Recipient Test",
+            body: "Body",
+          })
+        ).resolves.toEqual({ id: "msg-123" });
+      }
+    });
+
+    // ── Defect 1: RFC 2047 subject encoding with per-word 75-char limit ──
+
+    it("returns ASCII subjects unchanged (no encoding)", async () => {
+      const { encodeMimeSubject: encode } = await import("./google-api");
+      expect(encode("Hello, World!")).toBe("Hello, World!");
+      expect(encode("Meeting Tomorrow @ 3pm")).toBe("Meeting Tomorrow @ 3pm");
+      expect(encode("")).toBe("");
+    });
+
+    it("encodes short Unicode subjects as a single valid encoded-word ≤ 75 chars", async () => {
+      const cases = [
+        "こんにちは",    // Japanese
+        "Héllo",         // accented
+        "🚀",            // emoji (4-byte UTF-8)
+        "Ü",             // 2-byte
+      ];
+      for (const subject of cases) {
+        const encoded = encodeMimeSubject(subject);
+        // Must be a single encoded-word
+        expect(encoded).toMatch(/^=\?UTF-8\?B\?[A-Za-z0-9+/]+=*\?=$/);
+        // Must be ≤ 75 chars
+        expect(encoded.length).toBeLessThanOrEqual(75);
+        // Must round-trip
+        const b64 = encoded.slice(10, -2);
+        expect(Buffer.from(b64, "base64").toString("utf-8")).toBe(subject);
+      }
+    });
+
+    it("splits long Unicode subjects into multiple encoded-words each ≤ 75 chars, joined by CRLF-space", async () => {
+      // 50 Japanese characters → well over 45 bytes per chunk → must split
+      const longJapanese = "あ".repeat(50);
+      const encoded = encodeMimeSubject(longJapanese);
+      const words = encoded.split("\r\n ");
+      expect(words.length).toBeGreaterThan(1);
+      for (const word of words) {
+        expect(word).toMatch(/^=\?UTF-8\?B\?[A-Za-z0-9+/]+=*\?=$/);
+        expect(word.length).toBeLessThanOrEqual(75);
+      }
+      // Round-trip: concatenate all decoded chunks
+      const decoded = words
+        .map((w) => Buffer.from(w.slice(10, -2), "base64").toString("utf-8"))
+        .join("");
+      expect(decoded).toBe(longJapanese);
+    });
+
+    it("splits long emoji subjects correctly (never mid-surrogate-pair)", async () => {
+      const emojiSubject = "🎉".repeat(20); // 4 bytes each × 20 = 80 bytes, must split
+      const encoded = encodeMimeSubject(emojiSubject);
+      const words = encoded.split("\r\n ");
+      expect(words.length).toBeGreaterThan(1);
+      const decoded = words.map((w) => Buffer.from(w.slice(10, -2), "base64").toString("utf-8")).join("");
+      expect(decoded).toBe(emojiSubject);
+    });
+
+    it("does not encode pure ASCII subjects that happen to contain non-ASCII-looking escapes", async () => {
+      const ascii = "Re: [JIRA-123] Fix the bug (urgent)";
+      expect(encodeMimeSubject(ascii)).toBe(ascii);
+    });
+
+    it("correctly encodes short non-ASCII subjects in a single encoded-word and round-trips", async () => {
+      await googleBroker.sendGmail("user-1", "personal", {
+        to: "recipient@example.com",
+        subject: "こんにちは世界",
+        body: "Unicode test body",
+      });
+      const mime = Buffer.from(JSON.parse(lastFetchCall()[1].body).raw, "base64url").toString("utf-8");
+      const match = mime.match(/Subject: (=\?UTF-8\?B\?[^\r]+?)(?:\r\n)/);
+      expect(match).not.toBeNull();
+      // Each encoded-word must be ≤ 75 chars
+      const words = match![1].split("\r\n ");
+      for (const w of words) expect(w.length).toBeLessThanOrEqual(75);
+      // Round-trip
+      const decoded = words.map((w) => Buffer.from(w.slice(10, -2), "base64").toString("utf-8")).join("");
+      expect(decoded).toBe("こんにちは世界");
+    });
+
+    it("correctly encodes a mixed ASCII+Unicode subject via sendGmail and round-trips", async () => {
+      const subject = "Café au lait & Crème brûlée";
+      await googleBroker.sendGmail("user-1", "personal", { to: "r@example.com", subject, body: "b" });
+      const mime = Buffer.from(JSON.parse(lastFetchCall()[1].body).raw, "base64url").toString("utf-8");
+      const match = mime.match(/Subject: (=\?UTF-8\?B\?[A-Za-z0-9+/]+=*\?=)/);
+      expect(match).not.toBeNull();
+      const decoded = Buffer.from(match![1].slice(10, -2), "base64").toString("utf-8");
+      expect(decoded).toBe(subject);
+    });
+
+    // ── Defect 4: Non-ASCII display names must be RFC 2047 encoded in To header ──
+
+    it("RFC 2047 encodes non-ASCII display names in the To header", async () => {
+      await googleBroker.sendGmail("user-1", "personal", {
+        to: "Jürgen <jurgen@example.com>",
+        subject: "Hello",
+        body: "Body",
+      });
+      const mime = Buffer.from(JSON.parse(lastFetchCall()[1].body).raw, "base64url").toString("utf-8");
+      // Display name must be encoded; raw 'ü' must NOT appear in To header
+      const toLine = mime.split("\r\n").find((l) => l.startsWith("To:"))!;
+      expect(toLine).not.toContain("Jürgen");
+      expect(toLine).toContain("=?UTF-8?B?");
+      expect(toLine).toContain("<jurgen@example.com>");
+    });
+
+    it("RFC 2047 encodes non-ASCII quoted display names in the To header", async () => {
+      await googleBroker.sendGmail("user-1", "personal", {
+        to: "\"Jürgen, Jr.\" <jurgen@example.com>",
+        subject: "Hello",
+        body: "Body",
+      });
+      const mime = Buffer.from(JSON.parse(lastFetchCall()[1].body).raw, "base64url").toString("utf-8");
+      const toLine = mime.split("\r\n").find((l) => l.startsWith("To:"))!;
+      expect(toLine).not.toContain("ü");
+      expect(toLine).toContain("=?UTF-8?B?");
+    });
+
+    it("preserves pure ASCII display names verbatim in the To header", async () => {
+      await googleBroker.sendGmail("user-1", "personal", {
+        to: "Alice Smith <alice@example.com>",
+        subject: "Hello",
+        body: "Body",
+      });
+      const mime = Buffer.from(JSON.parse(lastFetchCall()[1].body).raw, "base64url").toString("utf-8");
+      const toLine = mime.split("\r\n").find((l) => l.startsWith("To:"))!;
+      expect(toLine).toContain("Alice Smith <alice@example.com>");
+    });
+
+    // ── Defect 4: Escaped quotes in quoted display names ──
+
+    it("accepts valid backslash-escaped quotes and commas inside quoted display names", async () => {
+      const validCases = [
+        "\"Doe, \\\"Jane\\\"\" <jane@example.com>",   // "Doe, \"Jane\""
+        "\"\\\"Bob\\\", Alice\" <alice@example.com>",  // "\"Bob\", Alice"
+      ];
+      for (const to of validCases) {
+        await expect(
+          googleBroker.sendGmail("user-1", "personal", { to, subject: "Test", body: "Body" })
+        ).resolves.toEqual({ id: "msg-123" });
+      }
+    });
+
+    it("rejects display names with unescaped interior quotes", async () => {
+      const invalidCases = [
+        "\"un\"escaped\" <user@example.com>",          // unescaped interior "
+        "\"dangling\\ <user@example.com>",             // trailing backslash (closes quote early or malformed)
+      ];
+      for (const to of invalidCases) {
+        const err = await googleBroker.sendGmail("user-1", "personal", { to, subject: "Test", body: "Body" })
+          .catch((e: unknown) => e);
+        expect(err, `expected GoogleInputValidationError for: ${to}`).toBeInstanceOf(GoogleInputValidationError);
+        expect((err as GoogleInputValidationError).code).toBe("INVALID_INPUT");
+      }
+    });
+
+    // ── hasAsciiControlChars utility ──
+
+    it("hasAsciiControlChars detects NUL, CR, LF, TAB, VT, DEL and other C0 controls", () => {
+      expect(hasAsciiControlChars("\x00")).toBe(true);  // NUL
+      expect(hasAsciiControlChars("\r")).toBe(true);    // CR
+      expect(hasAsciiControlChars("\n")).toBe(true);    // LF
+      expect(hasAsciiControlChars("\t")).toBe(true);    // TAB
+      expect(hasAsciiControlChars("\x0B")).toBe(true);  // VT
+      expect(hasAsciiControlChars("\x1F")).toBe(true);  // US
+      expect(hasAsciiControlChars("\x7F")).toBe(true);  // DEL
+      expect(hasAsciiControlChars("hello")).toBe(false);
+      expect(hasAsciiControlChars("Jürgen")).toBe(false);
+      expect(hasAsciiControlChars("")).toBe(false);
+    });
+
+    // ── isValidRecipientAddress rejects control characters at all positions ──
+
+    it("isValidRecipientAddress rejects control characters in display names and addresses", () => {
+      expect(isValidRecipientAddress("Bad\x00Name <user@example.com>")).toBe(false);
+      expect(isValidRecipientAddress("user@example.com\x09")).toBe(false);  // trailing TAB
+      expect(isValidRecipientAddress("user@example.com\x7F")).toBe(false);  // DEL
+      expect(isValidRecipientAddress("Good <user@example.com>")).toBe(true);
+    });
+
+    // ── encodeMimeHeaderWords: exact encoded-word length limit ──
+
+    it("each encoded-word from encodeMimeHeaderWords is at most 75 characters", () => {
+      // A string requiring many chunks
+      const input = "α".repeat(100); // 2 bytes each × 100 = 200 bytes
+      const encoded = encodeMimeHeaderWords(input);
+      const words = encoded.split("\r\n ");
+      for (const word of words) {
+        expect(word.length).toBeLessThanOrEqual(75);
+      }
+    });
   });
 });

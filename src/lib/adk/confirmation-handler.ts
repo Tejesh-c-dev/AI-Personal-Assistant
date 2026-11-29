@@ -7,6 +7,7 @@ import { googleWriteApprovals, type Conversation, type User } from "../db/schema
 import {
   googleBroker,
   GoogleAuthorizationError,
+  GoogleInputValidationError,
   issueGoogleCapability,
   verifyGoogleCapability,
   type GoogleOperation,
@@ -190,6 +191,12 @@ export async function handleConfirmation(params: {
     await updateGoogleWriteApprovalStatus({ id: approvalId, userId: user.id, conversationId: conversation.id, status: "approved", result: output });
     return { output };
   } catch (error) {
+    // GoogleInputValidationError means the stored payload is invalid; execution never reached Google.
+    // Mark as "failed" (not "uncertain") and rethrow so API routes can return HTTP 400.
+    if (error instanceof GoogleInputValidationError) {
+      await updateGoogleWriteApprovalStatus({ id: approvalId, userId: user.id, conversationId: conversation.id, status: "failed" });
+      throw error;
+    }
     const status = executionStarted && !(error instanceof GoogleAuthorizationError) ? "uncertain" : "failed";
     await updateGoogleWriteApprovalStatus({ id: approvalId, userId: user.id, conversationId: conversation.id, status });
     if (error instanceof GoogleAuthorizationError) throw error;

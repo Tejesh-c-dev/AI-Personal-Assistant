@@ -13,10 +13,32 @@ export const GOOGLE_OPERATIONS = ["gmail.search", "gmail.get", "gmail.send", "ca
 export type GoogleOperation = typeof GOOGLE_OPERATIONS[number];
 export type GoogleReadOperation = Extract<GoogleOperation, "gmail.search" | "gmail.get" | "calendar.list" | "calendar.get" | "docs.search" | "docs.get" | "docs.export">;
 export class GoogleAuthorizationError extends Error {
-  constructor(public readonly code: "RECONNECT_REQUIRED" | "SCOPE_REQUIRED" | "GOOGLE_API_FAILED" | "INVALID_REQUEST" | "CONFIRMATION_REQUIRED") {
-    super(code === "RECONNECT_REQUIRED" ? "Reconnect this Google account to continue." : code === "SCOPE_REQUIRED" ? "Reconnect this Google account and grant the required permission." : code === "CONFIRMATION_REQUIRED" ? "Confirm this exact action in a separate user turn before it can run." : code === "INVALID_REQUEST" ? "The Google API request is invalid." : "The Google service could not complete the request.");
+  constructor(public readonly code: "RECONNECT_REQUIRED" | "SCOPE_REQUIRED" | "GOOGLE_API_FAILED" | "INVALID_REQUEST" | "CONFIRMATION_REQUIRED", customMessage?: string) {
+    super(customMessage ?? (code === "RECONNECT_REQUIRED" ? "Reconnect this Google account to continue." : code === "SCOPE_REQUIRED" ? "Reconnect this Google account and grant the required permission." : code === "CONFIRMATION_REQUIRED" ? "Confirm this exact action in a separate user turn before it can run." : code === "INVALID_REQUEST" ? "The Google API request is invalid." : "The Google service could not complete the request."));
     this.name = "GoogleAuthorizationError";
   }
+}
+
+/**
+ * Thrown when user-supplied input fields (recipient addresses, header values) are
+ * syntactically invalid. This is distinct from GoogleAuthorizationError and must
+ * never trigger reconnect flows. Maps to HTTP 400 at API boundaries.
+ */
+export class GoogleInputValidationError extends Error {
+  public readonly code = "INVALID_INPUT" as const;
+  constructor(message: string) {
+    super(message);
+    this.name = "GoogleInputValidationError";
+  }
+}
+
+/**
+ * Returns true if the string contains any ASCII control character:
+ * NUL (0x00), TAB (0x09), LF (0x0A), CR (0x0D), other C0 controls (0x01-0x1F), or DEL (0x7F).
+ * Tabs are explicitly rejected: this application has no use for them in header values.
+ */
+export function hasAsciiControlChars(value: string): boolean {
+  return /[\x00-\x1F\x7F]/.test(value);
 }
 
 const tokenCache = new Map<string, { token: string; expiresAt: number; accountVersion: number }>();
@@ -70,6 +92,210 @@ async function apiRequest<T>(userId: string, label: GoogleAccountLabel, operatio
 function googleUrl(path: string, params?: Record<string, string>): string { const url = new URL(`https://www.googleapis.com/${path}`); for (const [key, value] of Object.entries(params ?? {})) url.searchParams.set(key, value); return url.toString(); }
 function docsUrl(path: string, params?: Record<string, string>): string { const url = new URL(`https://docs.googleapis.com/${path}`); for (const [key, value] of Object.entries(params ?? {})) url.searchParams.set(key, value); return url.toString(); }
 
+const EMAIL_ADDR_REGEX = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
+
+function validateSingleRecipient(recipient: string): boolean {
+  const trimmed = recipient.trim();
+  if (!trimmed) return false;
+  // Reject any ASCII control characters in the entire recipient token (after trimming).
+  if (hasAsciiControlChars(trimmed)) return false;
+  const angleMatch = /^(.*)<([^<>]+)>$/.exec(trimmed);
+  if (angleMatch) {
+    const displayNameRaw = angleMatch[1].trimEnd();
+    const addr = angleMatch[2].trim();
+    if (displayNameRaw) {
+      const isQuoted = displayNameRaw.startsWith('"');
+      if (isQuoted) {
+        // Must be fully and properly quoted: starts and ends with an unescaped '"'.
+        if (!displayNameRaw.endsWith('"') || displayNameRaw.length < 2) return false;
+        // Walk interior to verify no unescaped interior '"' and no dangling '\'.
+        const interior = displayNameRaw.slice(1, -1);
+        let esc = false;
+        for (let i = 0; i < interior.length; i++) {
+          const c = interior[i];
+          if (esc) { esc = false; continue; }
+          if (c === "\\") {
+            if (i + 1 >= interior.length) return false; // dangling backslash
+            esc = true;
+            continue;
+          }
+          if (c === '"') return false; // unescaped interior quote
+        }
+        if (esc) return false; // dangling backslash at end of interior
+      }
+      // Reject ASCII control characters in display name (whether quoted or unquoted).
+      if (hasAsciiControlChars(displayNameRaw)) return false;
+    }
+    return EMAIL_ADDR_REGEX.test(addr);
+  }
+  return EMAIL_ADDR_REGEX.test(trimmed);
+}
+
+function splitEmailRecipients(raw: string): string[] | null {
+  const recipients: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  let inAngle = false;
+  let escaped = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const char = raw[i];
+    if (escaped) {
+      // Inside a quoted string a backslash-escaped character is literal.
+      // Only '\' and '"' are valid escapes per RFC 5321/2822; we accept any
+      // escaped byte here to avoid false negatives on well-formed input.
+      escaped = false;
+      current += char;
+      continue;
+    }
+    if (char === "\\" && inQuotes) {
+      // Peek ahead: a trailing backslash with nothing following is malformed.
+      if (i + 1 >= raw.length) return null;
+      escaped = true;
+      current += char;
+      continue;
+    }
+    if (char === '"' && !inAngle) {
+      inQuotes = !inQuotes;
+      current += char;
+    } else if (char === "<" && !inQuotes) {
+      inAngle = true;
+      current += char;
+    } else if (char === ">" && !inQuotes) {
+      inAngle = false;
+      current += char;
+    } else if (char === "," && !inQuotes && !inAngle) {
+      if (!current.trim()) return null;
+      recipients.push(current.trim());
+      current = "";
+    } else {
+      current += char;
+    }
+  }
+  if (inQuotes || inAngle || escaped) return null;
+  if (!current.trim()) return null;
+  recipients.push(current.trim());
+  return recipients;
+}
+
+export function isValidRecipientAddress(raw: string): boolean {
+  if (typeof raw !== "string" || !raw.trim()) return false;
+  // Reject all ASCII control characters (NUL, CR, LF, TAB, DEL, other C0 controls).
+  if (hasAsciiControlChars(raw)) return false;
+  const list = splitEmailRecipients(raw.trim());
+  if (!list || list.length === 0) return false;
+  return list.every(validateSingleRecipient);
+}
+
+/**
+ * RFC 2047 §2: encode a text string as one or more B-encoded encoded-words.
+ *
+ * Rules enforced:
+ * - Pure ASCII strings are returned as-is (no unnecessary encoding).
+ * - Each encoded-word is at most 75 characters: "=?UTF-8?B?" (10) + base64 + "?=" (2).
+ *   The base64 of N source bytes is ceil(N/3)*4 characters; with 10+2=12 overhead the
+ *   base64 budget is 63 characters → at most 47 source bytes per word (ceil(47/3)*4=64).
+ *   We use a conservative maximum of 45 source bytes → 60 base64 chars → 72 total (< 75).
+ * - Splits happen only at valid Unicode code-point boundaries (never mid-surrogate-pair
+ *   or mid-multi-byte-sequence). We iterate by code point and accumulate UTF-8 bytes.
+ * - Multiple encoded-words are joined by "\r\n " (valid MIME header folding whitespace).
+ */
+export function encodeMimeHeaderWords(text: string): string {
+  // If purely ASCII, return as-is.
+  if (!/[^\x00-\x7F]/.test(text)) return text;
+
+  const MAX_SOURCE_BYTES = 45;
+  const words: string[] = [];
+  let chunkBytes: number[] = [];
+
+  // Iterate by Unicode code point to avoid splitting surrogate pairs.
+  for (const cp of text) {
+    const cpBytes = Array.from(Buffer.from(cp, "utf-8"));
+    if (chunkBytes.length + cpBytes.length > MAX_SOURCE_BYTES) {
+      // Flush current chunk.
+      words.push(`=?UTF-8?B?${Buffer.from(chunkBytes).toString("base64")}?=`);
+      chunkBytes = [];
+    }
+    chunkBytes.push(...cpBytes);
+  }
+  if (chunkBytes.length > 0) {
+    words.push(`=?UTF-8?B?${Buffer.from(chunkBytes).toString("base64")}?=`);
+  }
+  return words.join("\r\n ");
+}
+
+/**
+ * Encode an email subject line for use in a MIME header.
+ * Pure ASCII subjects are returned unchanged. Non-ASCII subjects are encoded
+ * per RFC 2047 with chunking and folding (see encodeMimeHeaderWords).
+ */
+export function encodeMimeSubject(subject: string): string {
+  return encodeMimeHeaderWords(subject);
+}
+
+/**
+ * Unquote a quoted display name string (must start and end with '"') and
+ * unescape backslash-escaped characters. Returns the unescaped plain text.
+ */
+function unquoteDisplayName(quoted: string): string {
+  if (!quoted.startsWith('"') || !quoted.endsWith('"') || quoted.length < 2) return quoted;
+  const interior = quoted.slice(1, -1);
+  let result = "";
+  let esc = false;
+  for (const c of interior) {
+    if (esc) { result += c; esc = false; continue; }
+    if (c === "\\") { esc = true; continue; }
+    result += c;
+  }
+  return result;
+}
+
+/**
+ * Format a validated recipient address string for use in a MIME "To:" header value.
+ *
+ * For recipients with non-ASCII display names the display name is RFC 2047 B-encoded.
+ * Display names that are purely ASCII are preserved verbatim (no encoding needed).
+ * Non-ASCII display names are unquoted first if quoted, then encoded as an encoded-word
+ * sequence placed before the angle-addr (never inside quotes alongside an encoded-word).
+ *
+ * This function expects input that has already passed isValidRecipientAddress().
+ */
+function formatMimeToHeader(to: string): string {
+  const list = splitEmailRecipients(to.trim());
+  if (!list) return to.trim();
+  const parts = list.map((recipient) => {
+    const trimmed = recipient.trim();
+    const angleMatch = /^(.*)<([^<>]+)>$/.exec(trimmed);
+    if (angleMatch) {
+      const displayNameRaw = angleMatch[1].trimEnd();
+      const addr = angleMatch[2].trim();
+      if (displayNameRaw && /[^\x00-\x7F]/.test(displayNameRaw)) {
+        // Unquote if quoted, then RFC 2047 encode the plain text display name.
+        const plain = displayNameRaw.startsWith('"') ? unquoteDisplayName(displayNameRaw) : displayNameRaw;
+        const encoded = encodeMimeHeaderWords(plain);
+        return `${encoded} <${addr}>`;
+      }
+      return trimmed;
+    }
+    return trimmed;
+  });
+  return parts.join(", ");
+}
+
+/**
+ * Validate Gmail send input fields, throwing GoogleInputValidationError for
+ * any syntactically invalid or potentially header-injecting values.
+ * This must be called before any MIME serialization or API call.
+ */
+function validateGmailSendInput(input: { to: unknown; subject: unknown; body: unknown }): asserts input is { to: string; subject: string; body: string } {
+  if (typeof input.to !== "string") throw new GoogleInputValidationError("Recipient address must be a string.");
+  if (typeof input.subject !== "string") throw new GoogleInputValidationError("Subject must be a string.");
+  if (typeof input.body !== "string") throw new GoogleInputValidationError("Body must be a string.");
+  if (hasAsciiControlChars(input.to)) throw new GoogleInputValidationError("Recipient address contains illegal control characters.");
+  if (hasAsciiControlChars(input.subject)) throw new GoogleInputValidationError("Subject contains illegal control characters.");
+  if (!isValidRecipientAddress(input.to)) throw new GoogleInputValidationError("Invalid recipient email address format.");
+}
+
 export const googleBroker = {
   searchDocuments(userId: string, label: GoogleAccountLabel, name: string, matchMode: "exact" | "partial" = "exact", pageToken?: string, expectedAccountId?: string) {
     const escaped = name.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
@@ -81,7 +307,13 @@ export const googleBroker = {
   },
   searchGmail(userId: string, label: GoogleAccountLabel, query: string, maxResults = 20, expectedAccountId?: string) { return apiRequest(userId, label, "gmail.search", googleUrl("gmail/v1/users/me/messages", { q: query, maxResults: String(Math.min(Math.max(maxResults, 1), 100)) }), "GET", undefined, expectedAccountId); },
   getGmailMessage(userId: string, label: GoogleAccountLabel, messageId: string, expectedAccountId?: string) { return apiRequest(userId, label, "gmail.get", googleUrl(`gmail/v1/users/me/messages/${encodeURIComponent(messageId)}`, { format: "full" }), "GET", undefined, expectedAccountId); },
-  sendGmail(userId: string, label: GoogleAccountLabel, input: { to: string; subject: string; body: string }, expectedAccountId?: string) { const raw = Buffer.from(`To: ${input.to}\r\nSubject: ${input.subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n${input.body}`).toString("base64url"); return apiRequest(userId, label, "gmail.send", googleUrl("gmail/v1/users/me/messages/send"), "POST", { raw }, expectedAccountId); },
+  async sendGmail(userId: string, label: GoogleAccountLabel, input: { to: string; subject: string; body: string }, expectedAccountId?: string) {
+    validateGmailSendInput(input);
+    const toHeader = formatMimeToHeader(input.to.trim());
+    const encodedSubject = encodeMimeSubject(input.subject);
+    const raw = Buffer.from(`To: ${toHeader}\r\nSubject: ${encodedSubject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n${input.body}`).toString("base64url");
+    return apiRequest(userId, label, "gmail.send", googleUrl("gmail/v1/users/me/messages/send"), "POST", { raw }, expectedAccountId);
+  },
   listCalendarEvents(userId: string, label: GoogleAccountLabel, calendarId = "primary", timeMin?: string, timeMax?: string, expectedAccountId?: string) { return apiRequest(userId, label, "calendar.list", googleUrl(`calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`, { ...(timeMin ? { timeMin } : {}), ...(timeMax ? { timeMax } : {}), singleEvents: "true", orderBy: "startTime" }), "GET", undefined, expectedAccountId); },
   getCalendarEvent(userId: string, label: GoogleAccountLabel, eventId: string, calendarId = "primary", expectedAccountId?: string) { return apiRequest(userId, label, "calendar.get", googleUrl(`calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`), "GET", undefined, expectedAccountId); },
   createCalendarEvent(userId: string, label: GoogleAccountLabel, event: Record<string, unknown>, calendarId = "primary", expectedAccountId?: string) { return apiRequest(userId, label, "calendar.create", googleUrl(`calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`), "POST", event, expectedAccountId); },

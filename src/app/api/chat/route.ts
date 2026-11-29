@@ -19,6 +19,7 @@ import {
 } from "../../../lib/auth";
 import {
   GoogleAuthorizationError,
+  GoogleInputValidationError,
   issueGoogleCapability,
   issueGoogleProposalCapability,
   GOOGLE_OPERATIONS,
@@ -254,7 +255,9 @@ async function handlePost(request: Request, requestId: string) {
             } catch (error) {
               logRequestFailure(requestId, "confirmation");
               let errMsg = "The confirmation could not be completed.";
-              if (
+              if (error instanceof GoogleInputValidationError) {
+                errMsg = error.message;
+              } else if (
                 error instanceof GoogleAuthorizationError &&
                 (error.code === "RECONNECT_REQUIRED" ||
                   error.code === "SCOPE_REQUIRED")
@@ -314,6 +317,9 @@ async function handlePost(request: Request, requestId: string) {
         return response;
       } catch (error) {
         logRequestFailure(requestId, "confirmation");
+        if (error instanceof GoogleInputValidationError) {
+          return errorResponse(error.message, 400);
+        }
         if (
           error instanceof GoogleAuthorizationError &&
           (error.code === "RECONNECT_REQUIRED" ||
@@ -583,6 +589,9 @@ async function handlePost(request: Request, requestId: string) {
                 logRequestFailure(requestId, "agent_timeout");
                 send({ type: "error", error: "The agent request timed out." });
               }
+            } else if (error instanceof GoogleInputValidationError) {
+              logRequestFailure(requestId, "input_validation");
+              send({ type: "error", error: error.message });
             } else if (error instanceof GoogleAuthorizationError) {
               logRequestFailure(requestId, "google_authorization");
               send({
@@ -670,6 +679,10 @@ async function handlePost(request: Request, requestId: string) {
       ) {
         logRequestFailure(requestId, "agent_timeout");
         return errorResponse("The agent request timed out.", 504);
+      }
+      if (error instanceof GoogleInputValidationError) {
+        logRequestFailure(requestId, "input_validation");
+        return errorResponse(error.message, 400);
       }
       if (error instanceof GoogleAuthorizationError) {
         logRequestFailure(requestId, "google_authorization");

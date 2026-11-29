@@ -5,6 +5,8 @@ import { Type, type Schema } from "@google/genai";
 import {
   issueGoogleProposalCapability,
   verifyGoogleProposalCapability,
+  isValidRecipientAddress,
+  hasAsciiControlChars,
   type GoogleOperation,
 } from "../google-api";
 import { createGoogleWriteApproval } from "../google-write-approvals";
@@ -88,12 +90,24 @@ export function buildProposalTools(ctx: ProposalToolContext): FunctionTool[] {
       } as Schema,
       execute: async (rawInput: unknown) => {
         const input = (rawInput && typeof rawInput === "object" ? rawInput : {}) as Record<string, unknown>;
-        const to = String(input.to ?? "").trim();
-        const subject = String(input.subject ?? "").trim();
-        const body = String(input.body ?? "").trim();
+        const rawTo = typeof input.to === "string" ? input.to : String(input.to ?? "");
+        const rawSubject = typeof input.subject === "string" ? input.subject : String(input.subject ?? "");
+        const rawBody = typeof input.body === "string" ? input.body : String(input.body ?? "");
+
+        const to = rawTo.trim();
+        const subject = rawSubject.trim();
+        const body = rawBody.trim();
 
         if (!to || !subject || !body) {
           return { error: "'to', 'subject', and 'body' are all required to propose sending an email." };
+        }
+
+        if (hasAsciiControlChars(rawTo) || hasAsciiControlChars(rawSubject)) {
+          return { error: "Recipient and subject must not contain ASCII control characters (NUL, CR, LF, TAB, DEL, or other control characters)." };
+        }
+
+        if (!isValidRecipientAddress(to)) {
+          return { error: "Invalid recipient email address format." };
         }
 
         const payload = { to, subject, body };
