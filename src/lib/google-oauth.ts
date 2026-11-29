@@ -17,11 +17,28 @@ import {
 } from "./auth";
 import { encryptGoogleRefreshToken } from "./google-token-crypto";
 import { GoogleApiError } from "./google-api";
+import { logEvent, type OperationOutcome } from "./observability";
 
 export const GOOGLE_OAUTH_TIMEOUTS = {
   tokenExchangeMs: 10_000,
   revokeMs: 5_000,
 } as const;
+
+function logOAuthOutcome(
+  event: string,
+  startedAt: number,
+  outcome: OperationOutcome,
+  errorCategory?: "authorization" | "invalid_response" | "network_error" | "timeout" | "upstream_auth" | "upstream_error",
+  statusCode?: number,
+) {
+  logEvent(outcome === "success" ? "info" : outcome === "failure" ? "error" : "warn", event, {
+    operation: "oauth.token",
+    durationMs: Math.max(0, Date.now() - startedAt),
+    outcome,
+    ...(errorCategory ? { errorCategory } : {}),
+    ...(statusCode ? { statusCode } : {}),
+  });
+}
 
 function createOAuthTimeoutSignal(timeoutMs: number, callerSignal?: AbortSignal) {
   const controller = new AbortController();
@@ -163,6 +180,8 @@ export async function completeGoogleAuthorization(
     GOOGLE_OAUTH_TIMEOUTS.tokenExchangeMs,
     callerSignal,
   );
+  const tokenExchangeStartedAt = Date.now();
+  logEvent("info", "google.oauth.token_exchange.started", { operation: "oauth.token" });
   let tokenResponse: Response;
   let tokenPayload: unknown;
   try {
@@ -184,6 +203,7 @@ export async function completeGoogleAuthorization(
       });
     } catch (error) {
       if (timeoutHandle.didTimeout()) {
+        logOAuthOutcome("google.oauth.token_exchange.completed", tokenExchangeStartedAt, "timeout", "timeout");
         throw new GoogleApiError({
           category: "TIMEOUT",
           retryable: true,
@@ -193,8 +213,10 @@ export async function completeGoogleAuthorization(
         });
       }
       if (callerSignal?.aborted) {
+        logOAuthOutcome("google.oauth.token_exchange.completed", tokenExchangeStartedAt, "cancellation");
         throw callerSignal.reason ?? error;
       }
+      logOAuthOutcome("google.oauth.token_exchange.completed", tokenExchangeStartedAt, "failure", "network_error");
       throw new GoogleApiError({
         category: "NETWORK_ERROR",
         retryable: true,
@@ -216,8 +238,24 @@ export async function completeGoogleAuthorization(
     (transaction.operation === "connect" &&
       typeof tokenPayload.refresh_token !== "string")
   ) {
+    logOAuthOutcome(
+      "google.oauth.token_exchange.completed",
+      tokenExchangeStartedAt,
+      "failure",
+      !tokenResponse.ok
+        ? tokenResponse.status === 401 ? "upstream_auth" : "upstream_error"
+        : "invalid_response",
+      tokenResponse.status,
+    );
     throw new Error("Google authorization could not be completed.");
   }
+  logOAuthOutcome(
+    "google.oauth.token_exchange.completed",
+    tokenExchangeStartedAt,
+    "success",
+    undefined,
+    tokenResponse.status,
+  );
 
   const { payload } = await jwtVerify(tokenPayload.id_token, GOOGLE_JWKS, {
     issuer: GOOGLE_ISSUER,
@@ -277,6 +315,8 @@ export async function revokeGoogleToken(
     GOOGLE_OAUTH_TIMEOUTS.revokeMs,
     callerSignal,
   );
+  const revokeStartedAt = Date.now();
+  logEvent("info", "google.oauth.token_revocation.started", { operation: "oauth.token" });
 
   try {
     let response: Response;
@@ -294,6 +334,7 @@ export async function revokeGoogleToken(
       });
     } catch (error) {
       if (timeoutHandle.didTimeout()) {
+        logOAuthOutcome("google.oauth.token_revocation.completed", revokeStartedAt, "timeout", "timeout");
         throw new GoogleApiError({
           category: "TIMEOUT",
           retryable: false,
@@ -302,8 +343,10 @@ export async function revokeGoogleToken(
         });
       }
       if (callerSignal?.aborted) {
+        logOAuthOutcome("google.oauth.token_revocation.completed", revokeStartedAt, "cancellation");
         throw callerSignal.reason ?? error;
       }
+      logOAuthOutcome("google.oauth.token_revocation.completed", revokeStartedAt, "failure", "network_error");
       throw new GoogleApiError({
         category: "NETWORK_ERROR",
         retryable: false,
@@ -313,8 +356,16 @@ export async function revokeGoogleToken(
     }
 
     if (!response.ok) {
+      logOAuthOutcome(
+        "google.oauth.token_revocation.completed",
+        revokeStartedAt,
+        "failure",
+        response.status === 401 ? "upstream_auth" : "upstream_error",
+        response.status,
+      );
       throw new Error("Google token revocation failed.");
     }
+    logOAuthOutcome("google.oauth.token_revocation.completed", revokeStartedAt, "success", undefined, response.status);
   } finally {
     timeoutHandle.cleanup();
   }

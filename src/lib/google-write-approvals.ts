@@ -4,6 +4,7 @@ import { and, desc, eq, gt, isNull } from "drizzle-orm";
 import { getDatabase } from "./db";
 import { googleWriteApprovals } from "./db/schema";
 import type { GoogleAccountLabel, GoogleOperation } from "./google-api";
+import { logEvent } from "./observability";
 
 export async function createGoogleWriteApproval(input: { userId: string; conversationId: string; label: GoogleAccountLabel; googleAccountId: string; operation: GoogleOperation; payload: unknown; displayDetails?: Record<string, string> }) {
   const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
@@ -33,6 +34,11 @@ export async function rejectGoogleWriteApproval(input: { id: string; userId: str
     .set({ status: "rejected", consumedAt: now })
     .where(and(eq(googleWriteApprovals.id, input.id), eq(googleWriteApprovals.userId, input.userId), eq(googleWriteApprovals.conversationId, input.conversationId), eq(googleWriteApprovals.status, "pending"), isNull(googleWriteApprovals.consumedAt), gt(googleWriteApprovals.expiresAt, now)))
     .returning();
+  logEvent(approval ? "info" : "warn", "approval.rejected", {
+    operation: "approval",
+    outcome: approval ? "success" : "failure",
+    approvalStatus: approval ? "rejected" : "unavailable",
+  });
   return approval ?? null;
 }
 

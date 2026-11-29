@@ -14,6 +14,7 @@ import {
   type GoogleOperation,
 } from "../google-api";
 import { consumeGoogleWriteApproval, updateGoogleWriteApprovalStatus } from "../google-write-approvals";
+import { logEvent, sanitizeErrorCategory } from "../observability";
 
 export interface ConfirmationHandlerResult {
   output: string;
@@ -59,12 +60,48 @@ function formatExecutionResult(operation: GoogleOperation, label: string, result
  * 7. Execute the exact payload stored in the database via the broker.
  * 8. Return formatted deterministic result.
  */
-export async function handleConfirmation(params: {
+interface ConfirmationParams {
   approvalId: string;
   user: User;
   conversation: Conversation;
   selectedAccount?: string;
-}): Promise<ConfirmationHandlerResult> {
+}
+
+type ApprovalStatus = "approved" | "failed" | "uncertain";
+
+export async function handleConfirmation(params: ConfirmationParams): Promise<ConfirmationHandlerResult> {
+  const startedAt = Date.now();
+  let approvalStatus: ApprovalStatus | "unavailable" = "unavailable";
+  logEvent("info", "approval.confirmation.started", { operation: "approval" });
+  try {
+    const result = await executeConfirmation(params, (status) => {
+      approvalStatus = status;
+    });
+    logEvent("info", "approval.confirmation.completed", {
+      operation: "approval",
+      durationMs: Math.max(0, Date.now() - startedAt),
+      outcome: "success",
+      approvalStatus: "approved",
+    });
+    return result;
+  } catch (error) {
+    const failureCategory = sanitizeErrorCategory(error);
+    const outcome = failureCategory === "timeout" ? "timeout" : "failure";
+    logEvent("warn", "approval.confirmation.completed", {
+      operation: "approval",
+      durationMs: Math.max(0, Date.now() - startedAt),
+      outcome,
+      errorCategory: failureCategory,
+      approvalStatus,
+    });
+    throw error;
+  }
+}
+
+async function executeConfirmation(
+  params: ConfirmationParams,
+  setApprovalStatus: (status: ApprovalStatus) => void,
+): Promise<ConfirmationHandlerResult> {
   const { approvalId, user, conversation, selectedAccount } = params;
 
   // 1. Look up the pending approval without consuming it
@@ -190,25 +227,30 @@ export async function handleConfirmation(params: {
     }
     const output = formatExecutionResult(operation, consumed.label, rawResult);
     await updateGoogleWriteApprovalStatus({ id: approvalId, userId: user.id, conversationId: conversation.id, status: "approved", result: output });
+    setApprovalStatus("approved");
     return { output };
   } catch (error) {
     // GoogleInputValidationError means the stored payload is invalid; execution never reached Google.
     // Mark as "failed" (not "uncertain") and rethrow so API routes can return HTTP 400.
     if (error instanceof GoogleInputValidationError) {
       await updateGoogleWriteApprovalStatus({ id: approvalId, userId: user.id, conversationId: conversation.id, status: "failed" });
+      setApprovalStatus("failed");
       throw error;
     }
     if (error instanceof GoogleAuthorizationError) {
       await updateGoogleWriteApprovalStatus({ id: approvalId, userId: user.id, conversationId: conversation.id, status: "failed" });
+      setApprovalStatus("failed");
       throw error;
     }
     if (error instanceof GoogleApiError) {
       const status = error.mayHaveExecuted ? "uncertain" : "failed";
       await updateGoogleWriteApprovalStatus({ id: approvalId, userId: user.id, conversationId: conversation.id, status });
+      setApprovalStatus(status);
       throw new Error("CONFIRMATION_EXECUTION_FAILED");
     }
     const status = executionStarted ? "uncertain" : "failed";
     await updateGoogleWriteApprovalStatus({ id: approvalId, userId: user.id, conversationId: conversation.id, status });
+    setApprovalStatus(status);
     throw new Error("CONFIRMATION_EXECUTION_FAILED");
   }
 }

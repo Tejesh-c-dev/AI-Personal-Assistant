@@ -32,6 +32,8 @@ To rotate the secret safely, create a new strong value, update the n8n Header Au
 
 The n8n request timeout defaults to 150 seconds. Set `N8N_WEBHOOK_TIMEOUT_MS` to a positive millisecond value only when a deployment needs a different limit.
 
+Server-side diagnostics are emitted as structured JSON to the deployment's standard logs. `LOG_LEVEL` supports `debug`, `info`, `warn`, and `error`; it defaults to `info`. Events include generated request IDs and sanitized operational categories, not prompts, account identifiers, credentials, or provider payloads.
+
 After configuring both database variables, apply the checked-in Drizzle migrations with:
 
 ```bash

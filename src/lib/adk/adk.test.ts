@@ -768,6 +768,7 @@ describe("ADK Integration & Security Suite", () => {
     });
 
     it("executes only the stored approved payload, ignoring substituted model data", async () => {
+      const info = vi.spyOn(console, "info").mockImplementation(() => {});
       const storedPayload = { to: "approved@example.test", subject: "Approved", body: "Approved content" };
       mocks.select.mockReturnValue({
         from: () => ({ where: () => ({ limit: () => Promise.resolve([{
@@ -793,12 +794,24 @@ describe("ADK Integration & Security Suite", () => {
         conversation: dummyConversation,
         selectedAccount: "personal",
       });
+      const completion = JSON.parse(String(info.mock.calls.find(([line]) =>
+        String(line).includes("approval.confirmation.completed"),
+      )?.[0])) as Record<string, unknown>;
+      expect(completion).toMatchObject({
+        event: "approval.confirmation.completed",
+        operation: "approval",
+        outcome: "success",
+        approvalStatus: "approved",
+        durationMs: expect.any(Number),
+      });
+      expect(JSON.stringify(completion)).not.toMatch(/approved@example\.test|Approved content|acct-uuid-1|user-uuid-1/);
       expect(mocks.issueGoogleCapability).toHaveBeenCalledWith(
         dummyUser.id, "personal", ["gmail.send"], 300,
         { "gmail.send": JSON.stringify(storedPayload) }, "acct-uuid-1",
       );
       expect(mocks.sendGmail).toHaveBeenCalledWith(dummyUser.id, "personal", storedPayload, "acct-uuid-1");
       expect(mocks.sendGmail).not.toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining({ to: "attacker@example.test" }), expect.anything());
+      info.mockRestore();
     });
 
     it("atomically consumes approval, verifies capability with exact payload, and executes write", async () => {
@@ -879,6 +892,7 @@ describe("ADK Integration & Security Suite", () => {
     });
 
     it("does not expose provider exception details when an approved write fails", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       const payload = { to: "partner@example.com", subject: "Contract", body: "Approved text" };
       mocks.select.mockReturnValue({
         from: () => ({
@@ -907,6 +921,18 @@ describe("ADK Integration & Security Suite", () => {
         selectedAccount: "personal",
       })).rejects.toThrow("CONFIRMATION_EXECUTION_FAILED");
       expect(mocks.sendGmail).toHaveBeenCalledOnce();
+      const completion = JSON.parse(String(warn.mock.calls.find(([line]) =>
+        String(line).includes("approval.confirmation.completed"),
+      )?.[0])) as Record<string, unknown>;
+      expect(completion).toMatchObject({
+        event: "approval.confirmation.completed",
+        operation: "approval",
+        outcome: "failure",
+        approvalStatus: "uncertain",
+        errorCategory: "unknown",
+      });
+      expect(JSON.stringify(completion)).not.toMatch(/partner@example\.com|Approved text|provider token|SQL stack/);
+      warn.mockRestore();
     });
 
     it("prevents replay: second confirmation attempt finds consumedAt is not null and rejects", async () => {

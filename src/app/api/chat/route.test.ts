@@ -66,6 +66,9 @@ function makeRequest(body: unknown, headers: Record<string, string> = {}) {
 
 afterEach(() => {
   vi.clearAllMocks();
+  vi.spyOn(console, "info").mockRestore();
+  vi.spyOn(console, "warn").mockRestore();
+  vi.spyOn(console, "error").mockRestore();
   vi.unstubAllEnvs();
   vi.useRealTimers();
   globalThis.fetch = originalFetch;
@@ -90,6 +93,79 @@ describe("POST /api/chat", () => {
     }));
 
     expect(response.status).toBe(401);
+  });
+
+  it("logs successful requests with a server-generated correlated ID and no request content", async () => {
+    vi.stubEnv("USE_ADK", "false");
+    vi.stubEnv("N8N_WEBHOOK_URL", "http://localhost:5678/webhook/chat");
+    vi.stubEnv("N8N_WEBHOOK_SECRET", "synthetic-webhook-secret");
+    globalThis.fetch = vi.fn().mockResolvedValue(Response.json({ output: "Done" }));
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const syntheticPrompt = "synthetic private email subject";
+
+    const response = await POST(makeRequest({
+      message: syntheticPrompt,
+      sessionId: "00000000-0000-4000-8000-000000000002",
+      account: "personal",
+    }, { "X-Request-ID": "caller-supplied-id" }));
+
+    const requestId = response.headers.get("X-Request-ID");
+    const events = info.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+    expect(response.status).toBe(200);
+    expect(requestId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(requestId).not.toBe("caller-supplied-id");
+    expect(events).toContainEqual(expect.objectContaining({
+      event: "chat.request.started",
+      requestId,
+      operation: "chat",
+    }));
+    expect(events).toContainEqual(expect.objectContaining({
+      event: "chat.request.completed",
+      requestId,
+      outcome: "success",
+      statusCode: 200,
+    }));
+    expect(JSON.stringify(events)).not.toContain(syntheticPrompt);
+    expect(JSON.stringify(events)).not.toContain("synthetic-webhook-secret");
+  });
+
+  it("logs failed requests with sanitized categories", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const response = await POST(makeRequest({
+      message: "synthetic malformed request content",
+      sessionId: "00000000-0000-4000-8000-000000000002",
+      account: "personal",
+      timezone: "Invalid/Timezone",
+    }));
+    const events = warn.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+
+    expect(response.status).toBe(400);
+    expect(events).toContainEqual(expect.objectContaining({
+      event: "chat.request.completed",
+      requestId: response.headers.get("X-Request-ID"),
+      outcome: "failure",
+      errorCategory: "invalid_request",
+    }));
+    expect(JSON.stringify(events)).not.toContain("synthetic malformed request content");
+  });
+
+  it("keeps chat execution working when the logging sink throws", async () => {
+    vi.stubEnv("USE_ADK", "false");
+    vi.stubEnv("N8N_WEBHOOK_URL", "http://localhost:5678/webhook/chat");
+    vi.stubEnv("N8N_WEBHOOK_SECRET", "synthetic-webhook-secret");
+    globalThis.fetch = vi.fn().mockResolvedValue(Response.json({ output: "Done" }));
+    vi.spyOn(console, "info").mockImplementation(() => {
+      throw new Error("synthetic logging sink failure");
+    });
+
+    const response = await POST(makeRequest({
+      message: "Synthetic request",
+      sessionId: "00000000-0000-4000-8000-000000000002",
+      account: "personal",
+    }));
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ output: "Done" });
   });
 
   it("forwards the account instruction and preserves a valid upstream response", async () => {
@@ -685,6 +761,430 @@ describe("POST /api/chat", () => {
       expect(body.error).not.toContain("secret-token");
     });
 
+    it.each(["timeout", "cancellation"] as const)("logs agent %s outcomes consistently", async (mode) => {
+      vi.stubEnv("USE_ADK", "true");
+      if (mode === "timeout") vi.stubEnv("N8N_WEBHOOK_TIMEOUT_MS", "5");
+      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
+      const info = vi.spyOn(console, "info").mockImplementation(() => {});
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const requestController = new AbortController();
+      let markStarted!: () => void;
+      const runStarted = new Promise<void>((resolve) => {
+        markStarted = resolve;
+      });
+
+      adkMocks.createRunner.mockReturnValueOnce({
+        runner: {
+          runAsync: async function* ({ abortSignal }: { abortSignal: AbortSignal }) {
+            markStarted();
+            await new Promise<void>((_resolve, reject) => {
+              const abort = () => reject(new DOMException("synthetic cancellation detail", "AbortError"));
+              if (abortSignal.aborted) abort();
+              else abortSignal.addEventListener("abort", abort, { once: true });
+            });
+          },
+        },
+        sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent: vi.fn() },
+        appName: "ai-personal-assistant",
+      });
+
+      const request = new Request("http://localhost/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: "Synthetic request content",
+          sessionId: "00000000-0000-4000-8000-000000000002",
+          account: "personal",
+          timezone: "America/Los_Angeles",
+        }),
+        signal: requestController.signal,
+      });
+      const responsePromise = POST(request);
+      await runStarted;
+      if (mode === "cancellation") requestController.abort();
+      let response: Response | undefined;
+      if (mode === "cancellation") {
+        await expect(responsePromise).rejects.toMatchObject({ name: "AbortError" });
+      } else {
+        response = await responsePromise;
+      }
+      const events = [...info.mock.calls, ...warn.mock.calls, ...error.mock.calls]
+        .map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+      const agentCompletions = events.filter((entry) => entry.event === "agent.execution.completed");
+      const chatCompletions = events.filter((entry) => entry.event === "chat.request.completed");
+      const completion = agentCompletions[0];
+
+      expect(agentCompletions).toHaveLength(1);
+      expect(chatCompletions).toHaveLength(1);
+      if (mode === "timeout") {
+        expect(response?.status).toBe(504);
+        expect(chatCompletions[0]).toMatchObject({
+          outcome: "failure",
+          statusCode: 504,
+        });
+        expect(events).toContainEqual(expect.objectContaining({
+          event: "chat.stage.failed",
+          errorCategory: "timeout",
+        }));
+      } else {
+        expect(response).toBeUndefined();
+        expect(chatCompletions[0]).toMatchObject({
+          outcome: "cancellation",
+        });
+        expect(chatCompletions[0]).not.toHaveProperty("statusCode");
+        expect(chatCompletions[0]).not.toHaveProperty("errorCategory");
+        expect(events.filter((entry) => entry.event === "chat.stage.failed")).toHaveLength(0);
+      }
+      expect(completion).toMatchObject({
+        operation: "agent",
+        outcome: mode === "timeout" ? "timeout" : "cancellation",
+        durationMs: expect.any(Number),
+        ...(mode === "timeout" ? { errorCategory: "timeout" } : {}),
+      });
+      expect(JSON.stringify(events)).not.toContain("synthetic cancellation detail");
+      expect(JSON.stringify(events)).not.toContain("Synthetic request content");
+    });
+
+    it.each(["DOMException", "Error"] as const)("classifies an agent %s AbortError as cancellation instead of a timeout", async (kind) => {
+      vi.stubEnv("USE_ADK", "true");
+      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      adkMocks.createRunner.mockReturnValueOnce({
+        runner: {
+          runAsync: async function* () {
+            if (kind === "DOMException") throw new DOMException("Aborted", "AbortError");
+            const abortError = new Error("Aborted");
+            abortError.name = "AbortError";
+            throw abortError;
+          },
+        },
+        sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent: vi.fn() },
+        appName: "ai-personal-assistant",
+      });
+
+      await expect(POST(makeRequest({
+        message: "Synthetic request content",
+        sessionId: "00000000-0000-4000-8000-000000000002",
+        account: "personal",
+      }))).rejects.toMatchObject({ name: "AbortError" });
+
+      const events = [...warn.mock.calls, ...error.mock.calls]
+        .map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+      expect(events).toContainEqual(expect.objectContaining({
+        event: "agent.execution.completed",
+        outcome: "cancellation",
+      }));
+      expect(events).toContainEqual(expect.objectContaining({
+        event: "chat.request.completed",
+        outcome: "cancellation",
+      }));
+      expect(events.filter((entry) => entry.event === "chat.stage.failed")).toHaveLength(0);
+      expect(JSON.stringify(events)).not.toContain("timeout");
+      expect(JSON.stringify(events)).not.toContain("Aborted");
+      expect(JSON.stringify(events)).not.toContain("Synthetic request content");
+    });
+
+    it("propagates an already-aborted client request without logging a timeout response", async () => {
+      vi.stubEnv("USE_ADK", "true");
+      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const requestController = new AbortController();
+      requestController.abort();
+
+      adkMocks.createRunner.mockReturnValueOnce({
+        runner: { runAsync: async function* () {} },
+        sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent: vi.fn() },
+        appName: "ai-personal-assistant",
+      });
+
+      const request = new Request("http://localhost/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: "Synthetic request content",
+          sessionId: "00000000-0000-4000-8000-000000000002",
+          account: "personal",
+          timezone: "America/Los_Angeles",
+        }),
+        signal: requestController.signal,
+      });
+
+      await expect(POST(request)).rejects.toMatchObject({ name: "AbortError" });
+
+      const events = [...warn.mock.calls, ...error.mock.calls]
+        .map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+      expect(events).toContainEqual(expect.objectContaining({
+        event: "agent.execution.completed",
+        outcome: "cancellation",
+      }));
+      expect(events).toContainEqual(expect.objectContaining({
+        event: "chat.request.completed",
+        outcome: "cancellation",
+      }));
+      expect(events.filter((entry) => entry.event === "chat.request.completed")).toHaveLength(1);
+      expect(events.filter((entry) => entry.event === "chat.stage.failed")).toHaveLength(0);
+      expect(JSON.stringify(events)).not.toContain("Synthetic request content");
+    });
+
+    it("streams agent AbortError as a cancellation with matching completion outcomes", async () => {
+      vi.stubEnv("USE_ADK", "true");
+      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
+      const info = vi.spyOn(console, "info").mockImplementation(() => {});
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const runAsync = vi.fn(async function* () {
+        throw new DOMException("synthetic streaming cancellation", "AbortError");
+      });
+      adkMocks.createRunner.mockReturnValueOnce({
+        runner: { runAsync },
+        sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent: vi.fn() },
+        appName: "ai-personal-assistant",
+      });
+
+      const response = await POST(makeRequest({
+        message: "Synthetic request content",
+        sessionId: "00000000-0000-4000-8000-000000000002",
+        account: "personal",
+        stream: true,
+      }));
+      const body = await response.text();
+      const sseEvents = [...body.matchAll(/^data: (.+)$/gm)].map(([, data]) => JSON.parse(data) as Record<string, unknown>);
+      const logs = [...info.mock.calls, ...warn.mock.calls, ...error.mock.calls]
+        .map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+
+      expect(runAsync).toHaveBeenCalledOnce();
+      expect(sseEvents.map((event) => event.type)).toEqual(["start", "activity"]);
+      expect(sseEvents[1]).toMatchObject({ status: "cancelled" });
+      expect(logs).toContainEqual(expect.objectContaining({ event: "agent.execution.completed", outcome: "cancellation" }));
+      expect(logs).toContainEqual(expect.objectContaining({ event: "chat.request.completed", outcome: "cancellation" }));
+      expect(logs.filter((event) => event.event === "agent.execution.completed")).toHaveLength(1);
+      expect(logs.filter((event) => event.event === "chat.request.completed")).toHaveLength(1);
+      expect(logs.filter((event) => event.event === "chat.stage.failed")).toHaveLength(0);
+      expect(JSON.stringify(logs)).not.toContain("timeout");
+      expect(JSON.stringify(logs)).not.toContain("synthetic streaming cancellation");
+    });
+
+    it("streams a genuine agent deadline as a timeout in both lifecycle events", async () => {
+      vi.stubEnv("USE_ADK", "true");
+      vi.stubEnv("N8N_WEBHOOK_TIMEOUT_MS", "5");
+      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
+      const info = vi.spyOn(console, "info").mockImplementation(() => {});
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      let markStarted!: () => void;
+      const runStarted = new Promise<void>((resolve) => { markStarted = resolve; });
+      adkMocks.createRunner.mockReturnValueOnce({
+        runner: {
+          runAsync: async function* ({ abortSignal }: { abortSignal: AbortSignal }) {
+            markStarted();
+            await new Promise<void>((_resolve, reject) => {
+              const abort = () => reject(new DOMException("Aborted", "AbortError"));
+              if (abortSignal.aborted) abort();
+              else abortSignal.addEventListener("abort", abort, { once: true });
+            });
+          },
+        },
+        sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent: vi.fn() },
+        appName: "ai-personal-assistant",
+      });
+
+      const responsePromise = POST(makeRequest({
+        message: "Synthetic request content",
+        sessionId: "00000000-0000-4000-8000-000000000002",
+        account: "personal",
+        stream: true,
+      }));
+      await runStarted;
+      const response = await responsePromise;
+      const body = await response.text();
+      const logs = [...info.mock.calls, ...warn.mock.calls, ...error.mock.calls]
+        .map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+
+      expect(body).toContain('"type":"error","error":"The agent request timed out."');
+      expect(logs).toContainEqual(expect.objectContaining({
+        event: "agent.execution.completed", outcome: "timeout", errorCategory: "timeout",
+      }));
+      expect(logs).toContainEqual(expect.objectContaining({
+        event: "chat.request.completed", outcome: "timeout", errorCategory: "timeout", statusCode: 200,
+      }));
+      expect(logs.filter((event) => event.event === "chat.request.completed")).toHaveLength(1);
+    });
+
+    it("keeps client-request aborts classified as cancellation while a stream is running", async () => {
+      vi.stubEnv("USE_ADK", "true");
+      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
+      const info = vi.spyOn(console, "info").mockImplementation(() => {});
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const requestController = new AbortController();
+      let markStarted!: () => void;
+      const runStarted = new Promise<void>((resolve) => { markStarted = resolve; });
+      adkMocks.createRunner.mockReturnValueOnce({
+        runner: {
+          runAsync: async function* ({ abortSignal }: { abortSignal: AbortSignal }) {
+            markStarted();
+            await new Promise<void>((_resolve, reject) => {
+              const abort = () => reject(new DOMException("Aborted", "AbortError"));
+              if (abortSignal.aborted) abort();
+              else abortSignal.addEventListener("abort", abort, { once: true });
+            });
+          },
+        },
+        sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent: vi.fn() },
+        appName: "ai-personal-assistant",
+      });
+      const request = new Request("http://localhost/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: "Synthetic request content",
+          sessionId: "00000000-0000-4000-8000-000000000002",
+          account: "personal",
+          timezone: "America/Los_Angeles",
+          stream: true,
+        }),
+        signal: requestController.signal,
+      });
+      const responsePromise = POST(request);
+      await runStarted;
+      requestController.abort();
+      const response = await responsePromise;
+      await response.text();
+      const logs = [...info.mock.calls, ...warn.mock.calls, ...error.mock.calls]
+        .map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+
+      expect(logs).toContainEqual(expect.objectContaining({ event: "agent.execution.completed", outcome: "cancellation" }));
+      expect(logs).toContainEqual(expect.objectContaining({ event: "chat.request.completed", outcome: "cancellation" }));
+      expect(logs.filter((event) => event.event === "chat.request.completed")).toHaveLength(1);
+      expect(logs.filter((event) => event.event === "chat.stage.failed")).toHaveLength(0);
+    });
+
+    it("classifies a normally resolving streaming runner as cancellation after client abort", async () => {
+      vi.stubEnv("USE_ADK", "true");
+      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
+      const info = vi.spyOn(console, "info").mockImplementation(() => {});
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const requestController = new AbortController();
+      let markStarted!: () => void;
+      let resolveRunner!: () => void;
+      const runStarted = new Promise<void>((resolve) => { markStarted = resolve; });
+      const runnerGate = new Promise<void>((resolve) => { resolveRunner = resolve; });
+      const appendEvent = vi.fn();
+      adkMocks.createRunner.mockReturnValueOnce({
+        runner: {
+          runAsync: async function* () {
+            markStarted();
+            await runnerGate;
+          },
+        },
+        sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent },
+        appName: "ai-personal-assistant",
+      });
+      const request = new Request("http://localhost/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        body: JSON.stringify({
+          message: "Synthetic request content",
+          sessionId: "00000000-0000-4000-8000-000000000002",
+          account: "personal",
+          timezone: "America/Los_Angeles",
+          stream: true,
+        }),
+        signal: requestController.signal,
+      });
+
+      const responsePromise = POST(request);
+      await runStarted;
+      requestController.abort();
+      resolveRunner();
+      const response = await responsePromise;
+      const body = await response.text();
+      const logs = [...info.mock.calls, ...warn.mock.calls, ...error.mock.calls]
+        .map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+
+      expect(response.headers.get("Content-Type")).toContain("text/event-stream");
+      expect(body).toContain('"type":"activity"');
+      expect(body).toContain('"status":"cancelled"');
+      expect(appendEvent).not.toHaveBeenCalled();
+      expect(logs).toContainEqual(expect.objectContaining({ event: "agent.execution.completed", outcome: "cancellation" }));
+      expect(logs).toContainEqual(expect.objectContaining({ event: "chat.request.completed", outcome: "cancellation" }));
+      expect(logs.filter((event) => event.event === "agent.execution.completed")).toHaveLength(1);
+      expect(logs.filter((event) => event.event === "chat.request.completed")).toHaveLength(1);
+    });
+
+    it("keeps ordinary streaming errors as failures with the existing SSE error event", async () => {
+      vi.stubEnv("USE_ADK", "true");
+      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
+      const info = vi.spyOn(console, "info").mockImplementation(() => {});
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      adkMocks.createRunner.mockReturnValueOnce({
+        runner: { runAsync: async function* () { throw new Error("synthetic provider failure"); } },
+        sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent: vi.fn() },
+        appName: "ai-personal-assistant",
+      });
+
+      const response = await POST(makeRequest({
+        message: "Synthetic request content",
+        sessionId: "00000000-0000-4000-8000-000000000002",
+        account: "personal",
+        stream: true,
+      }));
+      const body = await response.text();
+      const logs = [...info.mock.calls, ...warn.mock.calls, ...error.mock.calls]
+        .map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+
+      expect(body).toContain('"type":"error","error":"The assistant could not complete your request."');
+      expect(logs).toContainEqual(expect.objectContaining({ event: "agent.execution.completed", outcome: "failure" }));
+      expect(logs).toContainEqual(expect.objectContaining({ event: "chat.request.completed", outcome: "failure" }));
+      expect(logs.filter((event) => event.event === "chat.request.completed")).toHaveLength(1);
+      expect(JSON.stringify(logs)).not.toContain("synthetic provider failure");
+    });
+
+    it("closes a pre-aborted streaming request without invoking the runner or emitting SSE events", async () => {
+      vi.stubEnv("USE_ADK", "true");
+      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
+      const info = vi.spyOn(console, "info").mockImplementation(() => {});
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const runAsync = vi.fn(async function* () {});
+      adkMocks.createRunner.mockReturnValueOnce({
+        runner: { runAsync },
+        sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent: vi.fn() },
+        appName: "ai-personal-assistant",
+      });
+      const requestController = new AbortController();
+      requestController.abort();
+      const request = new Request("http://localhost/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        body: JSON.stringify({
+          message: "Synthetic request content",
+          sessionId: "00000000-0000-4000-8000-000000000002",
+          account: "personal",
+          timezone: "America/Los_Angeles",
+        }),
+        signal: requestController.signal,
+      });
+
+      const response = await POST(request);
+      expect(await response.text()).toBe("");
+      const logs = [...info.mock.calls, ...warn.mock.calls, ...error.mock.calls]
+        .map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+      expect(runAsync).not.toHaveBeenCalled();
+      expect(logs).toContainEqual(expect.objectContaining({ event: "agent.execution.completed", outcome: "cancellation" }));
+      expect(logs).toContainEqual(expect.objectContaining({ event: "chat.request.completed", outcome: "cancellation" }));
+      expect(logs.filter((event) => event.event === "agent.execution.completed")).toHaveLength(1);
+      expect(logs.filter((event) => event.event === "chat.request.completed")).toHaveLength(1);
+      expect(logs.filter((event) => event.event === "chat.stage.failed")).toHaveLength(0);
+      expect(JSON.stringify(logs)).not.toContain("timeout");
+    });
+
     it("maps non-timeout GoogleApiError in non-streaming ADK execution to sanitized 502", async () => {
       vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
@@ -1191,6 +1691,87 @@ describe("POST /api/chat", () => {
         type: "error",
         error: "Recipient address is invalid.",
       });
+    });
+
+    it.each([
+      { name: "success", toolResponse: { messages: [] }, outcome: "success", errorCategory: undefined },
+      {
+        name: "failure",
+        toolResponse: { error: "Bearer synthetic-secret and private message body", category: "UPSTREAM_AUTH" },
+        outcome: "failure",
+        errorCategory: "upstream_auth",
+      },
+    ])("logs sanitized tool execution $name", async ({ toolResponse, outcome, errorCategory }) => {
+      vi.stubEnv("USE_ADK", "true");
+      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
+      const info = vi.spyOn(console, "info").mockImplementation(() => {});
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      adkMocks.createRunner.mockReturnValueOnce({
+        runner: {
+          runAsync: async function* () {
+            yield createEvent({
+              invocationId: "tool-call",
+              author: "personal_assistant",
+              content: {
+                role: "model",
+                parts: [{
+                  functionCall: {
+                    id: "synthetic-tool-call-id",
+                    name: "personal_gmail_search",
+                    args: { query: "synthetic private subject" },
+                  },
+                }],
+              },
+            });
+            yield createEvent({
+              invocationId: "tool-response",
+              author: "personal_assistant",
+              content: {
+                role: "user",
+                parts: [{
+                  functionResponse: {
+                    id: "synthetic-tool-call-id",
+                    name: "personal_gmail_search",
+                    response: toolResponse,
+                  },
+                }],
+              },
+            });
+            yield createEvent({
+              invocationId: "agent-final",
+              author: "personal_assistant",
+              content: { role: "model", parts: [{ text: "Synthetic answer" }] },
+              turnComplete: true,
+            });
+          },
+        },
+        sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent: vi.fn() },
+        appName: "ai-personal-assistant",
+      });
+
+      const response = await POST(makeRequest({
+        message: "Synthetic request content",
+        sessionId: "00000000-0000-4000-8000-000000000002",
+        account: "personal",
+      }));
+      const entries = [...info.mock.calls, ...warn.mock.calls]
+        .map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+      const completed = entries.find((entry) => entry.event === "agent.tool.completed");
+
+      expect(response.status).toBe(200);
+      expect(completed?.requestId).toBe(response.headers.get("X-Request-ID"));
+      expect(entries).toContainEqual(expect.objectContaining({
+        event: "agent.tool.started",
+        operation: "gmail.search",
+      }));
+      expect(completed).toMatchObject({
+        operation: "gmail.search",
+        outcome,
+        durationMs: expect.any(Number),
+        ...(errorCategory ? { errorCategory } : {}),
+      });
+      expect(JSON.stringify(entries)).not.toMatch(/synthetic private subject|Synthetic request content|synthetic-secret|private message body|synthetic-tool-call-id/);
     });
   });
 });

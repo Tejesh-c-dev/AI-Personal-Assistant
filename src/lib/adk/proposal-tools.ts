@@ -12,6 +12,7 @@ import {
 } from "../google-api";
 import { createGoogleWriteApproval } from "../google-write-approvals";
 import { createTrustedTimeContext, resolveCalendarTime, type TrustedTimeContext } from "../trusted-time";
+import { logEvent, sanitizeErrorCategory } from "../observability";
 
 export interface ProposalToolContext {
   userId: string;
@@ -34,6 +35,7 @@ async function createApprovalForOperation(
   payload: unknown,
   displayDetails: Record<string, string>,
 ) {
+  const startedAt = Date.now();
   try {
     const token = await issueGoogleProposalCapability(userId, label, operation, conversationId);
     const verified = await verifyGoogleProposalCapability(token, operation);
@@ -47,6 +49,12 @@ async function createApprovalForOperation(
       displayDetails,
     });
 
+    logEvent("info", "approval.proposed", {
+      operation,
+      durationMs: Math.max(0, Date.now() - startedAt),
+      outcome: "success",
+      approvalStatus: "pending",
+    });
     return {
       approvalId: stored.approvalId,
       expiresAt: stored.expiresAt,
@@ -54,6 +62,13 @@ async function createApprovalForOperation(
       status: "pending_confirmation" as const,
     };
   } catch (error) {
+    logEvent("warn", "approval.proposed", {
+      operation,
+      durationMs: Math.max(0, Date.now() - startedAt),
+      outcome: "failure",
+      errorCategory: sanitizeErrorCategory(error),
+      approvalStatus: "failed",
+    });
     if (error instanceof GoogleAuthorizationError) {
       const message =
         error.code === "RECONNECT_REQUIRED"

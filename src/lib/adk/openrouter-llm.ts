@@ -5,6 +5,12 @@ import { BaseLlm } from "@google/adk";
 import type { BaseLlmConnection } from "@google/adk";
 import type { LlmRequest, LlmResponse } from "@google/adk";
 import type { FunctionDeclaration } from "@google/genai";
+import {
+  logEvent,
+  sanitizeErrorCategory,
+  type ErrorCategory,
+  type OperationOutcome,
+} from "../observability";
 
 type OpenRouterMessage = Record<string, unknown>;
 type JsonObject = Record<string, unknown>;
@@ -23,7 +29,7 @@ export type OpenRouterFailureCategory =
   | "network failure"
   | "configuration failure"
   | "invalid response"
-  | "unsupported operation";
+  | "unsupported_operation";
 
 export type OpenRouterDiagnostics = {
   stage: OpenRouterFailureStage;
@@ -41,7 +47,7 @@ export class OpenRouterError extends Error {
     readonly code: "CONFIGURATION" | "REQUEST" | "UPSTREAM" | "TIMEOUT" | "UNSUPPORTED",
     readonly diagnostics: OpenRouterDiagnostics = {
       stage: code === "CONFIGURATION" ? "configuration" : "response validation",
-      category: code === "CONFIGURATION" ? "configuration failure" : code === "TIMEOUT" ? "timeout" : code === "UNSUPPORTED" ? "unsupported operation" : "invalid response",
+      category: code === "CONFIGURATION" ? "configuration failure" : code === "TIMEOUT" ? "timeout" : code === "UNSUPPORTED" ? "unsupported_operation" : "invalid response",
     },
   ) {
     super("OpenRouter inference request failed.");
@@ -197,6 +203,36 @@ export class OpenRouterLlm extends BaseLlm {
   }
 
   async *generateContentAsync(request: LlmRequest, stream = false, abortSignal?: AbortSignal): AsyncGenerator<LlmResponse, void> {
+    const startedAt = Date.now();
+    let outcome: OperationOutcome = "failure";
+    let errorCategory: ErrorCategory = "unknown";
+    logEvent("info", "llm.request.started", { operation: "openrouter" });
+    try {
+      yield* this.generateContentAsyncInternal(request, stream, abortSignal);
+      outcome = "success";
+    } catch (error) {
+      if (abortSignal?.aborted) {
+        outcome = "cancellation";
+      } else if (error instanceof OpenRouterError && error.code === "TIMEOUT") {
+        outcome = "timeout";
+        errorCategory = "timeout";
+      } else {
+        errorCategory = error instanceof OpenRouterError
+          ? sanitizeErrorCategory(error.diagnostics.category)
+          : "upstream_provider_failure";
+      }
+      throw error;
+    } finally {
+      logEvent(outcome === "success" ? "info" : outcome === "failure" ? "error" : "warn", "llm.request.completed", {
+        operation: "openrouter",
+        durationMs: Math.max(0, Date.now() - startedAt),
+        outcome,
+        ...(outcome === "success" || outcome === "cancellation" ? {} : { errorCategory }),
+      });
+    }
+  }
+
+  private async *generateContentAsyncInternal(request: LlmRequest, stream = false, abortSignal?: AbortSignal): AsyncGenerator<LlmResponse, void> {
     const apiKey = process.env.OPENROUTER_API_KEY?.trim();
     if (!apiKey || !this.model) throw new OpenRouterError("CONFIGURATION");
     let endpoint = "https://openrouter.ai/api/v1/chat/completions";

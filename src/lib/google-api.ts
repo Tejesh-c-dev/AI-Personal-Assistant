@@ -7,6 +7,7 @@ import { decryptGoogleRefreshToken } from "./google-token-crypto";
 import { findGoogleAccount, getGoogleConfig, markGoogleAccountRevoked } from "./auth";
 import { getDatabase } from "./db";
 import { googleCapabilities } from "./db/schema";
+import { logEvent, sanitizeErrorCategory, type OperationName, type OperationOutcome } from "./observability";
 
 export type GoogleAccountLabel = string;
 export const GOOGLE_OPERATIONS = ["gmail.search", "gmail.get", "gmail.send", "calendar.list", "calendar.get", "calendar.create", "docs.search", "docs.get", "docs.create", "docs.insert", "docs.export"] as const;
@@ -369,6 +370,34 @@ async function accessToken(userId: string, label: GoogleAccountLabel, expectedAc
 }
 
 async function apiRequest<T>(userId: string, label: GoogleAccountLabel, operation: GoogleOperation, url: string, method = "GET", body?: unknown, expectedAccountId?: string, callerSignal?: AbortSignal): Promise<T> {
+  const startedAt = Date.now();
+  logEvent("info", "google.api.started", { operation });
+  try {
+    const result = await apiRequestWithRetries<T>(userId, label, operation, url, method, body, expectedAccountId, callerSignal);
+    logEvent("info", "google.api.completed", {
+      operation,
+      durationMs: Math.max(0, Date.now() - startedAt),
+      outcome: "success",
+    });
+    return result;
+  } catch (error) {
+    const googleError = error instanceof GoogleApiError ? error : undefined;
+    const outcome: OperationOutcome = callerSignal?.aborted
+      ? "cancellation"
+      : googleError?.category === "TIMEOUT" ? "timeout" : "failure";
+    const loggedOperation: OperationName = googleError?.operation === "oauth.token" ? "oauth.token" : operation;
+    logEvent(outcome === "failure" ? "error" : "warn", "google.api.completed", {
+      operation: loggedOperation,
+      durationMs: Math.max(0, Date.now() - startedAt),
+      outcome,
+      ...(outcome === "cancellation" ? {} : { errorCategory: sanitizeErrorCategory(error) }),
+      ...(googleError?.status ? { statusCode: googleError.status } : {}),
+    });
+    throw error;
+  }
+}
+
+async function apiRequestWithRetries<T>(userId: string, label: GoogleAccountLabel, operation: GoogleOperation, url: string, method = "GET", body?: unknown, expectedAccountId?: string, callerSignal?: AbortSignal): Promise<T> {
   if (callerSignal?.aborted) {
     throw toAbortError(callerSignal, undefined);
   }
@@ -421,6 +450,11 @@ async function apiRequest<T>(userId: string, label: GoogleAccountLabel, operatio
           if (isIdempotentRead && attempt < maxAttempts) {
             const delay = Math.random() * backoff;
             if (Date.now() - startTime + delay <= 25_000) {
+              logEvent("warn", "google.api.retry", {
+                operation,
+                retryAttempt: attempt + 1,
+                errorCategory: "timeout",
+              });
               await sleepWithAbort(delay, callerSignal);
               backoff *= 2;
               continue;
@@ -436,6 +470,11 @@ async function apiRequest<T>(userId: string, label: GoogleAccountLabel, operatio
         if (isIdempotentRead && attempt < maxAttempts) {
           const delay = Math.random() * backoff;
           if (Date.now() - startTime + delay <= 25_000) {
+            logEvent("warn", "google.api.retry", {
+              operation,
+              retryAttempt: attempt + 1,
+              errorCategory: "network_error",
+            });
             await sleepWithAbort(delay, callerSignal);
             backoff *= 2;
             continue;
@@ -454,6 +493,11 @@ async function apiRequest<T>(userId: string, label: GoogleAccountLabel, operatio
           // 401 handling for reads: fetch a fresh token and retry exactly once.
           if (isIdempotentRead && !hasRetried401) {
             hasRetried401 = true;
+            logEvent("warn", "google.api.retry", {
+              operation,
+              retryAttempt: attempt + 1,
+              errorCategory: "upstream_auth",
+            });
             token = await accessToken(userId, label, expectedAccountId, callerSignal);
             continue;
           }
@@ -467,6 +511,11 @@ async function apiRequest<T>(userId: string, label: GoogleAccountLabel, operatio
           if (Date.now() - startTime + delay > 25_000) {
             throw err;
           }
+          logEvent("warn", "google.api.retry", {
+            operation,
+            retryAttempt: attempt + 1,
+            errorCategory: sanitizeErrorCategory(err.category),
+          });
           await sleepWithAbort(delay, callerSignal);
           backoff *= 2;
           continue; // retry loop

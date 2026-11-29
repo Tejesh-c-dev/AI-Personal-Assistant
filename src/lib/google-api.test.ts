@@ -45,6 +45,52 @@ describe("Google API broker", () => {
     expect(mocks.fetch.mock.calls[1][1].headers.Authorization).toBe("Bearer access-secret");
   });
 
+  it("logs Google retries and sanitized final API failures without request data", async () => {
+    const makeToken = () => Response.json({ access_token: "synthetic-access-secret", expires_in: 3600 });
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+
+    try {
+      mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-observability-retry" }));
+      mocks.fetch
+        .mockResolvedValueOnce(makeToken())
+        .mockResolvedValueOnce(new Response("private response body", { status: 429 }))
+        .mockResolvedValueOnce(Response.json({ messages: [] }));
+      await googleBroker.searchGmail("synthetic-user-id", "personal", "synthetic private subject");
+
+      mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-observability-failure" }));
+      mocks.fetch.mockReset()
+        .mockResolvedValueOnce(makeToken())
+        .mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: "private response body" } }), { status: 403 }));
+      await googleBroker.searchGmail("synthetic-user-id", "personal", "synthetic private subject").catch((failure: unknown) => failure);
+
+      const retries = warn.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+      const failures = error.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+      expect(retries).toContainEqual(expect.objectContaining({
+        event: "google.api.retry",
+        operation: "gmail.search",
+        retryAttempt: 2,
+        errorCategory: "rate_limited",
+      }));
+      expect(failures).toContainEqual(expect.objectContaining({
+        event: "google.api.completed",
+        operation: "gmail.search",
+        outcome: "failure",
+        errorCategory: "upstream_permission",
+        statusCode: 403,
+      }));
+      expect(JSON.stringify([...info.mock.calls, ...warn.mock.calls, ...error.mock.calls]))
+        .not.toMatch(/synthetic-user-id|synthetic private subject|private response body|access-secret|Bearer/);
+    } finally {
+      info.mockRestore();
+      warn.mockRestore();
+      error.mockRestore();
+      random.mockRestore();
+    }
+  });
+
   it("marks an invalid grant revoked and returns a sanitized reconnect error", async () => {
     mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-invalid-grant" }));
     mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ error: "invalid_grant", error_description: "private upstream detail" }), { status: 400 }));

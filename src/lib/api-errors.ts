@@ -1,19 +1,32 @@
 import { DatabaseUnavailableError } from "./db";
 
 import { NextResponse } from "next/server";
+import { logEvent, sanitizeErrorCategory } from "./observability";
 
 export function databaseErrorResponse(error: unknown, requestId?: string) {
   if (error instanceof DatabaseUnavailableError) {
+    logEvent("error", "database.request.failed", {
+      requestId,
+      errorCategory: "database",
+      statusCode: 503,
+    });
     return NextResponse.json({ error: error.message, code: "DATABASE_UNAVAILABLE" }, { status: 503 });
   }
 
-  console.error("Conversation database request failed.", { ...(requestId ? { requestId } : {}), category: "database" });
+  logEvent("error", "database.request.failed", {
+    requestId,
+    errorCategory: "database",
+    statusCode: 500,
+  });
   return NextResponse.json({ error: "Conversation history could not be loaded." }, { status: 500 });
 }
 
-/** Log only fixed diagnostic fields; never pass exception objects or user data here. */
 export function logRequestFailure(requestId: string, category: string): void {
-  console.error("Chat request failed.", { requestId, category });
+  logEvent("error", "chat.stage.failed", {
+    requestId,
+    operation: "chat",
+    errorCategory: sanitizeErrorCategory(category),
+  });
 }
 
 export function invalidRequestResponse(message = "Invalid request.") {

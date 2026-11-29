@@ -8,6 +8,17 @@ import {
   type Event,
 } from "@google/adk";
 import {
+  createRequestId,
+  getRequestLogContext,
+  logEvent,
+  runWithRequestContext,
+  sanitizeErrorCategory,
+  type ErrorCategory,
+  type OperationName,
+  type OperationOutcome,
+  type RequestLogContext,
+} from "../../../lib/observability";
+import {
   databaseErrorResponse,
   logRequestFailure,
   unauthorizedResponse,
@@ -119,14 +130,20 @@ function errorResponse(message: string, status: number) {
   return NextResponse.json({ error: message }, { status });
 }
 
+function isAbortError(error: unknown): error is DOMException | Error {
+  return (error instanceof DOMException && error.name === "AbortError") ||
+    (error instanceof Error && error.name === "AbortError");
+}
+
 function ssePayload(payload: Record<string, unknown>): string {
   return `data: ${JSON.stringify(payload)}\n\n`;
 }
 
 function createSseResponse(
-  stream: ReadableStream,
+  stream: ReadableStream<Uint8Array>,
   requestId: string,
   conversationId: string,
+  getTerminalOutcome?: () => OperationOutcome | undefined,
 ): Response {
   const headers = new Headers({
     "Content-Type": "text/event-stream; charset=utf-8",
@@ -139,7 +156,183 @@ function createSseResponse(
     "Set-Cookie",
     `${ACTIVE_CONVERSATION_COOKIE}=${conversationId}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${60 * 60 * 24 * 365}${process.env.NODE_ENV === "production" ? "; Secure" : ""}`,
   );
-  return new Response(stream, { headers });
+  return new Response(observeSseStream(stream, getRequestLogContext(), getTerminalOutcome), { headers });
+}
+
+function observeSseStream(
+  stream: ReadableStream<Uint8Array>,
+  context?: RequestLogContext,
+  getTerminalOutcome?: () => OperationOutcome | undefined,
+): ReadableStream<Uint8Array> {
+  if (!context) return stream;
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let lineBuffer = "";
+  let outcome: OperationOutcome = "success";
+  let completed = false;
+
+  const inspectSse = (text: string) => {
+    lineBuffer += text;
+    const lines = lineBuffer.split("\n");
+    lineBuffer = lines.pop() ?? "";
+    if (lineBuffer.length > 65_536) lineBuffer = "";
+    for (const line of lines) {
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (data.length > 65_536) continue;
+      try {
+        const event = JSON.parse(data) as { type?: unknown; status?: unknown };
+        if (event.type === "error") outcome = "failure";
+        if (event.type === "activity" && event.status === "cancelled") outcome = "cancellation";
+      } catch {
+        // Ignore malformed protocol lines; the stream producer owns user-facing errors.
+      }
+    }
+  };
+
+  const finish = (streamOutcome: OperationOutcome) => {
+    if (completed) return;
+    completed = true;
+    runWithRequestContext(context, () => {
+      logEvent(streamOutcome === "failure" ? "error" : "info", "chat.request.completed", {
+        operation: "chat",
+        durationMs: Math.max(0, Date.now() - context.startedAt),
+        outcome: streamOutcome,
+        ...(streamOutcome === "failure" ? { errorCategory: "unknown" } :
+          streamOutcome === "timeout" ? { errorCategory: "timeout" } : {}),
+        statusCode: 200,
+      });
+    });
+  };
+
+  return new ReadableStream({
+    async pull(controller) {
+      try {
+        const result = await reader.read();
+        if (result.done) {
+          inspectSse(decoder.decode());
+          controller.close();
+          finish(getTerminalOutcome?.() ?? (context.signal?.aborted ? "cancellation" : outcome));
+          return;
+        }
+        inspectSse(decoder.decode(result.value, { stream: true }));
+        controller.enqueue(result.value);
+      } catch (error) {
+        finish(context.signal?.aborted ? "cancellation" : "failure");
+        controller.error(error);
+      }
+    },
+    async cancel(reason) {
+      try {
+        await reader.cancel(reason);
+      } finally {
+        finish("cancellation");
+      }
+    },
+  });
+}
+
+const toolOperationSuffixes: Array<[string, OperationName]> = [
+  ["_propose_send_email", "gmail.send"],
+  ["_propose_create_calendar_event", "calendar.create"],
+  ["_propose_create_document", "docs.create"],
+  ["_propose_insert_document_text", "docs.insert"],
+  ["_gmail_search", "gmail.search"],
+  ["_gmail_get", "gmail.get"],
+  ["_calendar_list", "calendar.list"],
+  ["_calendar_get", "calendar.get"],
+  ["_docs_search", "docs.search"],
+  ["_docs_get", "docs.get"],
+  ["_docs_export", "docs.export"],
+];
+
+function operationForTool(name: unknown): OperationName {
+  if (typeof name !== "string") return "agent";
+  return toolOperationSuffixes.find(([suffix]) => name.endsWith(suffix))?.[1] ?? "agent";
+}
+
+function observeToolEvents(event: Event, pending: Map<string, { operation: OperationName; startedAt: number }>) {
+  for (const call of getFunctionCalls(event)) {
+    if (typeof call.id !== "string") continue;
+    const operation = operationForTool(call.name);
+    pending.set(call.id, { operation, startedAt: Date.now() });
+    logEvent("info", "agent.tool.started", { operation });
+  }
+
+  for (const response of getFunctionResponses(event)) {
+    const active = typeof response.id === "string" ? pending.get(response.id) : undefined;
+    if (typeof response.id === "string") pending.delete(response.id);
+    const result = response.response && typeof response.response === "object"
+      ? response.response as Record<string, unknown>
+      : undefined;
+    const failed = Boolean(result && "error" in result);
+    const category = result?.category ?? result?.code;
+    logEvent(failed ? "warn" : "info", "agent.tool.completed", {
+      operation: active?.operation ?? operationForTool(response.name),
+      ...(active ? { durationMs: Math.max(0, Date.now() - active.startedAt) } : {}),
+      outcome: failed ? "failure" : "success",
+      ...(failed ? { errorCategory: sanitizeErrorCategory(category ?? "tool_error") } : {}),
+    });
+  }
+}
+
+function finishPendingTools(
+  pending: Map<string, { operation: OperationName; startedAt: number }>,
+  outcome: OperationOutcome,
+  errorCategory?: ErrorCategory,
+) {
+  for (const active of pending.values()) {
+    logEvent(outcome === "success" ? "info" : "warn", "agent.tool.completed", {
+      operation: active.operation,
+      durationMs: Math.max(0, Date.now() - active.startedAt),
+      outcome,
+      ...(errorCategory ? { errorCategory } : {}),
+    });
+  }
+  pending.clear();
+}
+
+function logAgentCompletion(startedAt: number, outcome: OperationOutcome, errorCategory?: ErrorCategory) {
+  logEvent(outcome === "success" ? "info" : "warn", "agent.execution.completed", {
+    operation: "agent",
+    durationMs: Math.max(0, Date.now() - startedAt),
+    outcome,
+    ...(errorCategory ? { errorCategory } : {}),
+  });
+}
+
+function agentErrorCategory(error: unknown): ErrorCategory {
+  if (error instanceof GoogleApiError) return sanitizeErrorCategory(error.category);
+  if (error instanceof OpenRouterError) return sanitizeErrorCategory(error.diagnostics.category);
+  return sanitizeErrorCategory(error);
+}
+
+function logChatCompletion(statusCode: number, startedAt: number) {
+  const outcome: OperationOutcome = statusCode < 400 ? "success" : "failure";
+  const errorCategory: ErrorCategory | undefined = statusCode < 400
+    ? undefined
+    : statusCode === 401 || statusCode === 403
+    ? "authorization"
+    : statusCode === 400
+    ? "invalid_request"
+    : statusCode === 503
+    ? "configuration"
+    : "unknown";
+  logEvent(outcome === "success" ? "info" : statusCode >= 500 ? "error" : "warn", "chat.request.completed", {
+    operation: "chat",
+    durationMs: Math.max(0, Date.now() - startedAt),
+    outcome,
+    statusCode,
+    ...(errorCategory ? { errorCategory } : {}),
+  });
+}
+
+function logChatCancellation(startedAt: number) {
+  logEvent("warn", "chat.request.completed", {
+    operation: "chat",
+    durationMs: Math.max(0, Date.now() - startedAt),
+    outcome: "cancellation",
+  });
 }
 
 async function handlePost(request: Request, requestId: string) {
@@ -147,7 +340,6 @@ async function handlePost(request: Request, requestId: string) {
   try {
     authenticatedUser = await getCurrentUser();
   } catch (error) {
-    logRequestFailure(requestId, "database");
     return databaseErrorResponse(error, requestId);
   }
   if (!authenticatedUser) {
@@ -207,7 +399,6 @@ async function handlePost(request: Request, requestId: string) {
       }
     }
   } catch (error) {
-    logRequestFailure(requestId, "database");
     return databaseErrorResponse(error, requestId);
   }
 
@@ -380,7 +571,6 @@ async function handlePost(request: Request, requestId: string) {
         content: body.message.trim(),
       });
     } catch (error) {
-      logRequestFailure(requestId, "database");
       return databaseErrorResponse(error, requestId);
     }
 
@@ -404,7 +594,6 @@ async function handlePost(request: Request, requestId: string) {
           error.category === "TIMEOUT" ? 504 : 502,
         );
       }
-      logRequestFailure(requestId, "database");
       return databaseErrorResponse(error, requestId);
     }
     const connectedLabels = connectedAccounts
@@ -429,7 +618,6 @@ async function handlePost(request: Request, requestId: string) {
           content: output,
         });
       } catch (error) {
-        logRequestFailure(requestId, "database");
         return databaseErrorResponse(error, requestId);
       }
 
@@ -490,6 +678,7 @@ async function handlePost(request: Request, requestId: string) {
       return errorResponse("The assistant is temporarily unavailable.", 502);
     }
 
+    const hydrationStartedAt = Date.now();
     try {
       await hydrateSession(
         sessionService,
@@ -497,12 +686,24 @@ async function handlePost(request: Request, requestId: string) {
         conversation.id,
         priorMessages,
       );
+      logEvent("info", "agent.session.hydrated", {
+        operation: "agent",
+        durationMs: Math.max(0, Date.now() - hydrationStartedAt),
+        outcome: "success",
+      });
     } catch {
+      logEvent("warn", "agent.session.hydrated", {
+        operation: "agent",
+        durationMs: Math.max(0, Date.now() - hydrationStartedAt),
+        outcome: "failure",
+        errorCategory: "database",
+      });
       logRequestFailure(requestId, "session_hydration");
       return errorResponse("Conversation history could not be prepared.", 502);
     }
 
     if (isStreamingRequested) {
+      let terminalOutcome: OperationOutcome | undefined;
       const stream = new ReadableStream({
         async start(streamController) {
           const encoder = new TextEncoder();
@@ -512,16 +713,33 @@ async function handlePost(request: Request, requestId: string) {
             } catch {}
           };
 
-          send({ type: "start", requestId });
-
           const controller = new AbortController();
           const onClientAbort = () => controller.abort();
           request.signal.addEventListener("abort", onClientAbort);
-          const timeout = setTimeout(() => controller.abort(), getTimeoutMs());
+          if (request.signal.aborted) onClientAbort();
+          let deadlineExpired = false;
+          const timeout = setTimeout(() => {
+            deadlineExpired = true;
+            controller.abort();
+          }, getTimeoutMs());
 
           const events: Event[] = [];
+          const pendingTools = new Map<string, { operation: OperationName; startedAt: number }>();
+          const agentStartedAt = Date.now();
+          let agentOutcome: OperationOutcome = "failure";
+          let agentFailure: ErrorCategory | undefined;
           let accumulatedText = "";
           let completedNormally = false;
+
+          if (request.signal.aborted) {
+            clearTimeout(timeout);
+            request.signal.removeEventListener("abort", onClientAbort);
+            logAgentCompletion(agentStartedAt, "cancellation");
+            streamController.close();
+            return;
+          }
+
+          send({ type: "start", requestId });
 
           try {
             for await (const event of runner.runAsync({
@@ -539,6 +757,7 @@ async function handlePost(request: Request, requestId: string) {
               abortSignal: controller.signal,
             })) {
               events.push(event);
+              observeToolEvents(event, pendingTools);
 
               // 1. Tool execution running
               const functionCalls = getFunctionCalls(event);
@@ -595,27 +814,41 @@ async function handlePost(request: Request, requestId: string) {
               }
             }
 
-            completedNormally = true;
+            if (request.signal.aborted) {
+              agentOutcome = "cancellation";
+              send({
+                type: "activity",
+                id: "cancel",
+                label: "Cancelled by user",
+                status: "cancelled",
+              });
+            } else {
+              completedNormally = true;
+              agentOutcome = "success";
+            }
           } catch (error) {
-            if (
+            if (deadlineExpired) {
+              agentOutcome = "timeout";
+              agentFailure = "timeout";
+              logRequestFailure(requestId, "agent_timeout");
+              send({ type: "error", error: "The agent request timed out." });
+            } else if (
               controller.signal.aborted ||
-              (error instanceof DOMException && error.name === "AbortError")
+              isAbortError(error)
             ) {
-              if (request.signal.aborted) {
-                send({
-                  type: "activity",
-                  id: "cancel",
-                  label: "Cancelled by user",
-                  status: "cancelled",
-                });
-              } else {
-                logRequestFailure(requestId, "agent_timeout");
-                send({ type: "error", error: "The agent request timed out." });
-              }
+              agentOutcome = "cancellation";
+              send({
+                type: "activity",
+                id: "cancel",
+                label: request.signal.aborted ? "Cancelled by user" : "Cancelled",
+                status: "cancelled",
+              });
             } else if (error instanceof GoogleInputValidationError) {
+              agentFailure = "invalid_input";
               logRequestFailure(requestId, "input_validation");
               send({ type: "error", error: error.message });
             } else if (error instanceof GoogleAuthorizationError) {
+              agentFailure = "authorization";
               logRequestFailure(requestId, "google_authorization");
               send({
                 type: "error",
@@ -623,6 +856,8 @@ async function handlePost(request: Request, requestId: string) {
                   "Google authorization is required. Please reconnect or grant the required access.",
               });
             } else if (error instanceof GoogleApiError) {
+              if (error.category === "TIMEOUT") agentOutcome = "timeout";
+              agentFailure = agentErrorCategory(error);
               logRequestFailure(requestId, error.category === "TIMEOUT" ? "google_timeout" : "google_api");
               send({
                 type: "error",
@@ -635,9 +870,12 @@ async function handlePost(request: Request, requestId: string) {
               error instanceof OpenRouterError &&
               error.code === "TIMEOUT"
             ) {
+              agentOutcome = "timeout";
+              agentFailure = "timeout";
               logRequestFailure(requestId, "openrouter_timeout");
               send({ type: "error", error: "The agent request timed out." });
             } else {
+              agentFailure = agentErrorCategory(error);
               logRequestFailure(requestId, "agent_provider");
               send({
                 type: "error",
@@ -647,6 +885,9 @@ async function handlePost(request: Request, requestId: string) {
           } finally {
             clearTimeout(timeout);
             request.signal.removeEventListener("abort", onClientAbort);
+            terminalOutcome = agentOutcome;
+            logAgentCompletion(agentStartedAt, agentOutcome, agentFailure);
+            finishPendingTools(pendingTools, agentOutcome, agentFailure);
           }
 
           if (completedNormally) {
@@ -668,6 +909,7 @@ async function handlePost(request: Request, requestId: string) {
                     : randomUUID(),
               });
             } catch {
+              terminalOutcome = "failure";
               logRequestFailure(requestId, "database");
               send({
                 type: "error",
@@ -680,13 +922,22 @@ async function handlePost(request: Request, requestId: string) {
         },
       });
 
-      return createSseResponse(stream, requestId, conversation.id);
+      return createSseResponse(stream, requestId, conversation.id, () => terminalOutcome);
     }
 
     // Non-streaming normal agent path
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), getTimeoutMs());
+    let timedOut = false;
+    const onClientAbort = () => controller.abort();
+    request.signal.addEventListener("abort", onClientAbort);
+    if (request.signal.aborted) controller.abort();
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, getTimeoutMs());
     const events: Event[] = [];
+    const pendingTools = new Map<string, { operation: OperationName; startedAt: number }>();
+    const agentStartedAt = Date.now();
 
     try {
       for await (const event of runner.runAsync({
@@ -703,12 +954,35 @@ async function handlePost(request: Request, requestId: string) {
         abortSignal: controller.signal,
       })) {
         events.push(event);
+        observeToolEvents(event, pendingTools);
+      }
+      if (request.signal.aborted) {
+        throw new DOMException("The client request was aborted.", "AbortError");
+      }
+      if (timedOut) {
+        throw new DOMException("The agent request timed out.", "AbortError");
       }
     } catch (error) {
-      if (
-        controller.signal.aborted ||
-        (error instanceof DOMException && error.name === "AbortError")
-      ) {
+      const abortError = isAbortError(error);
+      const cancelled =
+        request.signal.aborted ||
+        (!timedOut &&
+          (abortError ||
+            (error instanceof OpenRouterError && error.code === "REQUEST")));
+      const requestTimedOut = !cancelled && timedOut;
+      const integrationTimedOut =
+        (error instanceof GoogleApiError && error.category === "TIMEOUT") ||
+        (error instanceof OpenRouterError && error.code === "TIMEOUT");
+      const outcome: OperationOutcome = cancelled
+        ? "cancellation"
+        : requestTimedOut || integrationTimedOut ? "timeout" : "failure";
+      const category = cancelled ? undefined : outcome === "timeout" ? "timeout" : agentErrorCategory(error);
+      logAgentCompletion(agentStartedAt, outcome, category);
+      finishPendingTools(pendingTools, outcome, category);
+      if (cancelled) {
+        throw new DOMException("The agent request was cancelled.", "AbortError");
+      }
+      if (requestTimedOut) {
         logRequestFailure(requestId, "agent_timeout");
         return errorResponse("The agent request timed out.", 504);
       }
@@ -743,7 +1017,10 @@ async function handlePost(request: Request, requestId: string) {
       );
     } finally {
       clearTimeout(timeout);
+      request.signal.removeEventListener("abort", onClientAbort);
     }
+    logAgentCompletion(agentStartedAt, "success");
+    finishPendingTools(pendingTools, "success");
 
     const assistantText =
       extractFinalResponse(events) || "I was unable to complete your request.";
@@ -754,7 +1031,6 @@ async function handlePost(request: Request, requestId: string) {
         content: assistantText,
       });
     } catch (error) {
-      logRequestFailure(requestId, "database");
       return databaseErrorResponse(error, requestId);
     }
 
@@ -1010,15 +1286,31 @@ async function handlePost(request: Request, requestId: string) {
 }
 
 export async function POST(request: Request) {
-  const requestId = randomUUID();
-  try {
-    const response = await handlePost(request, requestId);
-    response.headers.set("X-Request-ID", requestId);
-    return response;
-  } catch {
-    logRequestFailure(requestId, "unexpected");
-    const response = errorResponse("The request could not be completed.", 500);
-    response.headers.set("X-Request-ID", requestId);
-    return response;
-  }
+  const requestId = createRequestId();
+  const startedAt = Date.now();
+  const context = { requestId, startedAt, signal: request.signal };
+  return runWithRequestContext(context, async () => {
+    logEvent("info", "chat.request.started", { operation: "chat" });
+    try {
+      const response = await handlePost(request, requestId);
+      response.headers.set("X-Request-ID", requestId);
+      if (!response.headers.get("Content-Type")?.startsWith("text/event-stream")) {
+        logChatCompletion(response.status, startedAt);
+      }
+      return response;
+    } catch (error) {
+      if (
+        request.signal.aborted ||
+        (error instanceof DOMException && error.name === "AbortError")
+      ) {
+        logChatCancellation(startedAt);
+        throw error;
+      }
+      logRequestFailure(requestId, "unexpected");
+      const response = errorResponse("The request could not be completed.", 500);
+      response.headers.set("X-Request-ID", requestId);
+      logChatCompletion(response.status, startedAt);
+      return response;
+    }
+  });
 }
