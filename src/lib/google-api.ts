@@ -180,6 +180,29 @@ function toAbortError(callerSignal: AbortSignal | undefined, fallback: unknown):
 }
 
 /**
+ * Waits for `delayMs` milliseconds, but rejects immediately (cleaning up the timer)
+ * if `callerSignal` fires before the delay completes.  This lets retry backoff honour
+ * caller cancellation without leaving dangling timers.
+ */
+function sleepWithAbort(delayMs: number, callerSignal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (callerSignal?.aborted) {
+      reject(toAbortError(callerSignal, undefined));
+      return;
+    }
+    const timer = setTimeout(() => {
+      callerSignal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+    function onAbort() {
+      clearTimeout(timer);
+      reject(toAbortError(callerSignal, undefined));
+    }
+    callerSignal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
  * Thrown when user-supplied input fields (recipient addresses, header values) are
  * syntactically invalid. This is distinct from GoogleAuthorizationError and must
  * never trigger reconnect flows. Maps to HTTP 400 at API boundaries.
@@ -202,6 +225,31 @@ export function hasAsciiControlChars(value: string): boolean {
 }
 
 const tokenCache = new Map<string, { token: string; expiresAt: number; accountVersion: number }>();
+
+/**
+ * Map for coalescing in‑flight OAuth refreshes. The key combines the Google account ID
+ * and the account version (derived from updatedAt). Only one refresh request is issued
+ * per unique key; concurrent callers share the same Promise.
+ */
+const refreshInFlight = new Map<string, Promise<string>>();
+
+/**
+ * Returns a shared refresh Promise for the given key, creating it via `createFn`
+ * if none exists. The Promise is removed from the map once settled.
+ */
+function getRefreshPromise(key: string, createFn: () => Promise<string>): Promise<string> {
+  const existing = refreshInFlight.get(key);
+  if (existing) return existing;
+  const p = createFn().finally(() => {
+    // Cleanup – only delete if the stored promise is this one to avoid race where a new one was set.
+    if (refreshInFlight.get(key) === p) {
+      refreshInFlight.delete(key);
+    }
+  });
+  refreshInFlight.set(key, p);
+  return p;
+}
+
 const GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
 const scopes: Record<GoogleOperation, string> = {
   "gmail.search": "https://www.googleapis.com/auth/gmail.modify", "gmail.get": "https://www.googleapis.com/auth/gmail.modify", "gmail.send": "https://www.googleapis.com/auth/gmail.send",
@@ -213,66 +261,111 @@ function googleAccountVersion(account: { updatedAt?: Date }): number {
   return account.updatedAt instanceof Date ? account.updatedAt.getTime() : 0;
 }
 
+/**
+ * Awaits `promise` while honouring `callerSignal`. If `callerSignal` aborts before
+ * `promise` settles, the returned Promise rejects immediately with the abort error
+ * without cancelling `promise` itself (so other callers sharing `promise` are unaffected).
+ */
+function awaitWithAbort<T>(promise: Promise<T>, callerSignal?: AbortSignal): Promise<T> {
+  if (!callerSignal) return promise;
+  if (callerSignal.aborted) {
+    return Promise.reject(toAbortError(callerSignal, undefined));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(toAbortError(callerSignal, undefined));
+    };
+    callerSignal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        callerSignal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        callerSignal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 async function accessToken(userId: string, label: GoogleAccountLabel, expectedAccountId?: string, callerSignal?: AbortSignal): Promise<string> {
   if (callerSignal?.aborted) {
     throw toAbortError(callerSignal, undefined);
   }
   const account = await findGoogleAccount(userId, label);
-  if (!account || account.status !== "active" || (expectedAccountId && account.id !== expectedAccountId)) throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
+  if (!account || account.status !== "active" || (expectedAccountId && account.id !== expectedAccountId))
+    throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
+  if (callerSignal?.aborted) {
+    throw toAbortError(callerSignal, undefined);
+  }
   const accountVersion = googleAccountVersion(account);
   const cached = tokenCache.get(account.id);
   if (cached && cached.accountVersion === accountVersion && cached.expiresAt > Date.now() + 60_000) return cached.token;
-  const refreshToken = decryptGoogleRefreshToken(account.refreshTokenCiphertext);
-  const { clientId, clientSecret } = getGoogleConfig();
-  const timeoutHandle = createTimeoutSignal(GOOGLE_API_TIMEOUTS.tokenMs, callerSignal);
-  try {
-    let response: Response;
+
+  const refreshKey = `${account.id}:${accountVersion}`;
+  // Coalesce concurrent refreshes using the shared map, while letting individual callers abort their wait.
+  const refreshPromise = getRefreshPromise(refreshKey, async () => {
+    const refreshToken = decryptGoogleRefreshToken(account.refreshTokenCiphertext);
+    const { clientId, clientSecret } = getGoogleConfig();
+    // Do NOT pass callerSignal here: the promise is shared across concurrent callers
+    // with potentially different (or no) cancellation signals. A single caller's abort
+    // must not propagate to all others. The internal timeout is sufficient.
+    const timeoutHandle = createTimeoutSignal(GOOGLE_API_TIMEOUTS.tokenMs);
     try {
-      response = await fetch(GOOGLE_TOKEN_ENDPOINT, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({ client_id: clientId, client_secret: clientSecret, refresh_token: refreshToken, grant_type: "refresh_token" }),
-        signal: timeoutHandle.signal,
-      });
-    } catch (error) {
-      if (timeoutHandle.didTimeout()) {
-        throw new GoogleApiError({ category: "TIMEOUT", retryable: true, mayHaveExecuted: false, operation: "oauth.token" });
+      let response: Response;
+      try {
+        response = await fetch(GOOGLE_TOKEN_ENDPOINT, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ client_id: clientId, client_secret: clientSecret, refresh_token: refreshToken, grant_type: "refresh_token" }),
+          signal: timeoutHandle.signal,
+        });
+      } catch {
+        if (timeoutHandle.didTimeout()) {
+          throw new GoogleApiError({ category: "TIMEOUT", retryable: true, mayHaveExecuted: false, operation: "oauth.token" });
+        }
+        // callerSignal is not wired into this fetch (shared promise); network errors propagate as-is.
+        throw new GoogleApiError({ category: "NETWORK_ERROR", retryable: true, mayHaveExecuted: false, operation: "oauth.token" });
       }
-      if (callerSignal?.aborted) {
-        throw toAbortError(callerSignal, error);
+      let payload: unknown = null;
+      let jsonParseFailed = false;
+      try {
+        payload = await response.json();
+      } catch {
+        if (timeoutHandle.didTimeout()) {
+          throw new GoogleApiError({ category: "TIMEOUT", retryable: true, mayHaveExecuted: false, operation: "oauth.token" });
+        }
+        jsonParseFailed = true;
       }
-      throw new GoogleApiError({ category: "NETWORK_ERROR", retryable: true, mayHaveExecuted: false, operation: "oauth.token" });
+      const record = typeof payload === "object" && payload !== null ? (payload as Record<string, unknown>) : {};
+      if (!response.ok) {
+        if (record.error === "invalid_grant") {
+          tokenCache.delete(account.id);
+          await markGoogleAccountRevoked(userId, label, account.id);
+          throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
+        }
+        throw classifyGoogleHttpError(response.status, response.headers?.get?.("retry-after"), false, "oauth.token");
+      }
+      if (jsonParseFailed || typeof record.access_token !== "string") {
+        throw new GoogleApiError({ category: "INVALID_RESPONSE", status: response.status, retryable: false, mayHaveExecuted: false, operation: "oauth.token" });
+      }
+      const tokenStr = record.access_token as string;
+      // Guard against a stale (older accountVersion) refresh overwriting a newer cache entry.
+      const existingCached = tokenCache.get(account.id);
+      if (!existingCached || existingCached.accountVersion <= accountVersion) {
+        tokenCache.set(account.id, {
+          token: tokenStr,
+          expiresAt: Date.now() + (typeof record.expires_in === "number" ? record.expires_in : 3600) * 1000,
+          accountVersion,
+        });
+      }
+      return tokenStr;
+    } finally {
+      timeoutHandle.cleanup();
     }
-    let payload: unknown = null;
-    let jsonParseFailed = false;
-    try {
-      payload = await response.json();
-    } catch (error) {
-      if (timeoutHandle.didTimeout()) {
-        throw new GoogleApiError({ category: "TIMEOUT", retryable: true, mayHaveExecuted: false, operation: "oauth.token" });
-      }
-      if (callerSignal?.aborted) {
-        throw toAbortError(callerSignal, error);
-      }
-      jsonParseFailed = true;
-    }
-    const record = typeof payload === "object" && payload !== null ? payload as Record<string, unknown> : {};
-    if (!response.ok) {
-      if (record.error === "invalid_grant") {
-        tokenCache.delete(account.id);
-        await markGoogleAccountRevoked(userId, label, account.id);
-        throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
-      }
-      throw classifyGoogleHttpError(response.status, response.headers?.get?.("retry-after"), false, "oauth.token");
-    }
-    if (jsonParseFailed || typeof record.access_token !== "string") {
-      throw new GoogleApiError({ category: "INVALID_RESPONSE", status: response.status, retryable: false, mayHaveExecuted: false, operation: "oauth.token" });
-    }
-    tokenCache.set(account.id, { token: record.access_token, expiresAt: Date.now() + (typeof record.expires_in === "number" ? record.expires_in : 3600) * 1000, accountVersion });
-    return record.access_token;
-  } finally {
-    timeoutHandle.cleanup();
-  }
+  });
+  return awaitWithAbort(refreshPromise, callerSignal);
 }
 
 async function apiRequest<T>(userId: string, label: GoogleAccountLabel, operation: GoogleOperation, url: string, method = "GET", body?: unknown, expectedAccountId?: string, callerSignal?: AbortSignal): Promise<T> {
@@ -280,50 +373,126 @@ async function apiRequest<T>(userId: string, label: GoogleAccountLabel, operatio
     throw toAbortError(callerSignal, undefined);
   }
   const account = await findGoogleAccount(userId, label);
-  if (!account || account.status !== "active" || (expectedAccountId && account.id !== expectedAccountId)) throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
-  if (!account.grantedScopes.includes(scopes[operation])) throw new GoogleAuthorizationError("SCOPE_REQUIRED");
-  const token = await accessToken(userId, label, expectedAccountId, callerSignal);
+  if (!account || account.status !== "active" || (expectedAccountId && account.id !== expectedAccountId))
+    throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
+  if (!account.grantedScopes.includes(scopes[operation]))
+    throw new GoogleAuthorizationError("SCOPE_REQUIRED");
+  let token = await accessToken(userId, label, expectedAccountId, callerSignal);
+
   const currentAccount = await findGoogleAccount(userId, label);
-  if (!currentAccount || currentAccount.status !== "active" || currentAccount.id !== account.id || (expectedAccountId && currentAccount.id !== expectedAccountId)) throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
+  if (!currentAccount || currentAccount.status !== "active" || currentAccount.id !== account.id || (expectedAccountId && currentAccount.id !== expectedAccountId))
+    throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
 
   const isWrite = writes.has(operation);
+  const isIdempotentRead = !isWrite && (
+    operation === "gmail.search" || operation === "gmail.get" ||
+    operation === "calendar.list" || operation === "calendar.get" ||
+    operation === "docs.search" || operation === "docs.get" ||
+    operation === "docs.export"
+  );
   const timeoutMs = isWrite ? GOOGLE_API_TIMEOUTS.writeMs : GOOGLE_API_TIMEOUTS.readMs;
-  const timeoutHandle = createTimeoutSignal(timeoutMs, callerSignal);
-  try {
-    let response: Response;
+
+  const maxAttempts = isIdempotentRead ? 3 : 1;
+  let attempt = 0;
+  const startTime = Date.now();
+  let backoff = 500; // initial ms
+  // Track whether we have already attempted a 401 token refresh, so we retry at most once.
+  let hasRetried401 = false;
+
+  while (true) {
+    if (callerSignal?.aborted) {
+      throw toAbortError(callerSignal, undefined);
+    }
+    attempt++;
+    const timeoutHandle = createTimeoutSignal(timeoutMs, callerSignal);
     try {
-      response = await fetch(url, {
-        method,
-        headers: { Authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        signal: timeoutHandle.signal,
-      });
-    } catch (error) {
-      if (timeoutHandle.didTimeout()) {
-        throw new GoogleApiError({ category: "TIMEOUT", retryable: !isWrite, mayHaveExecuted: isWrite, operation });
+      let response: Response;
+      try {
+        response = await fetch(url, {
+          method,
+          headers: { Authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          signal: timeoutHandle.signal,
+        });
+      } catch (error) {
+        if (timeoutHandle.didTimeout()) {
+          const timeoutErr = new GoogleApiError({ category: "TIMEOUT", retryable: !isWrite, mayHaveExecuted: isWrite, operation });
+          // Reads: retry on timeout if budget and attempts remain.
+          if (isIdempotentRead && attempt < maxAttempts) {
+            const delay = Math.random() * backoff;
+            if (Date.now() - startTime + delay <= 25_000) {
+              await sleepWithAbort(delay, callerSignal);
+              backoff *= 2;
+              continue;
+            }
+          }
+          throw timeoutErr;
+        }
+        if (callerSignal?.aborted) {
+          throw toAbortError(callerSignal, error);
+        }
+        const networkErr = new GoogleApiError({ category: "NETWORK_ERROR", retryable: !isWrite, mayHaveExecuted: isWrite, operation });
+        // Reads: retry on network error if budget and attempts remain.
+        if (isIdempotentRead && attempt < maxAttempts) {
+          const delay = Math.random() * backoff;
+          if (Date.now() - startTime + delay <= 25_000) {
+            await sleepWithAbort(delay, callerSignal);
+            backoff *= 2;
+            continue;
+          }
+        }
+        throw networkErr;
       }
-      if (callerSignal?.aborted) {
-        throw toAbortError(callerSignal, error);
+
+      if (!response.ok) {
+        const err = classifyGoogleHttpError(response.status, response.headers?.get?.("retry-after"), isWrite, operation);
+        if (response.status === 401) {
+          // Only evict if the cached token is the exact rejected one (avoid evicting a newer refresh).
+          if (tokenCache.get(account.id)?.token === token) {
+            tokenCache.delete(account.id);
+          }
+          // 401 handling for reads: fetch a fresh token and retry exactly once.
+          if (isIdempotentRead && !hasRetried401) {
+            hasRetried401 = true;
+            token = await accessToken(userId, label, expectedAccountId, callerSignal);
+            continue;
+          }
+        }
+        // Determine if we should schedule a retry based on err.retryable and attempts left.
+        if (isIdempotentRead && err.retryable && attempt < maxAttempts) {
+          const retryAfterFloor = err.retryAfterMs ?? 0;
+          const jitteredBackoff = Math.random() * backoff;
+          const delay = Math.max(retryAfterFloor, jitteredBackoff);
+          // Respect total 25s retry budget; on exhaustion throw the original classified error.
+          if (Date.now() - startTime + delay > 25_000) {
+            throw err;
+          }
+          await sleepWithAbort(delay, callerSignal);
+          backoff *= 2;
+          continue; // retry loop
+        }
+        // Non‑retryable or attempts exhausted.
+        throw err;
       }
-      throw new GoogleApiError({ category: "NETWORK_ERROR", retryable: !isWrite, mayHaveExecuted: isWrite, operation });
+
+      // Successful response
+      try {
+        if (operation === "docs.export") return await response.text() as T;
+        return await response.json() as T;
+      } catch (error) {
+        if (timeoutHandle.didTimeout()) {
+          throw new GoogleApiError({ category: "TIMEOUT", retryable: !isWrite, mayHaveExecuted: isWrite, operation });
+        }
+        if (callerSignal?.aborted) {
+          throw toAbortError(callerSignal, error);
+        }
+        throw new GoogleApiError({ category: "INVALID_RESPONSE", status: response.status, retryable: false, mayHaveExecuted: isWrite, operation });
+      }
+    } finally {
+      // Cleanup timeout
+      timeoutHandle.cleanup();
     }
-    if (!response.ok) {
-      throw classifyGoogleHttpError(response.status, response.headers?.get?.("retry-after"), isWrite, operation);
-    }
-    try {
-      if (operation === "docs.export") return await response.text() as T;
-      return await response.json() as T;
-    } catch (error) {
-      if (timeoutHandle.didTimeout()) {
-        throw new GoogleApiError({ category: "TIMEOUT", retryable: !isWrite, mayHaveExecuted: isWrite, operation });
-      }
-      if (callerSignal?.aborted) {
-        throw toAbortError(callerSignal, error);
-      }
-      throw new GoogleApiError({ category: "INVALID_RESPONSE", status: response.status, retryable: false, mayHaveExecuted: isWrite, operation });
-    }
-  } finally {
-    timeoutHandle.cleanup();
+    // break after return inside try
   }
 }
 function googleUrl(path: string, params?: Record<string, string>): string { const url = new URL(`https://www.googleapis.com/${path}`); for (const [key, value] of Object.entries(params ?? {})) url.searchParams.set(key, value); return url.toString(); }

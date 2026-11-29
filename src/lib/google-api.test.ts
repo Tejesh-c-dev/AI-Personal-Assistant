@@ -519,17 +519,13 @@ describe("Google API broker", () => {
     const tokenOk = () => new Response(JSON.stringify({ access_token: "access-secret", expires_in: 3600 }), { status: 200 });
 
     it.each([
-      { status: 401, category: "UPSTREAM_AUTH", retryable: false, body: { error: { message: "secret upstream 401 token leak" } } },
       { status: 403, category: "UPSTREAM_PERMISSION", retryable: false, body: { error: { message: "secret upstream 403 detail" } } },
       { status: 404, category: "NOT_FOUND", retryable: false, body: { error: { message: "secret upstream 404 detail" } } },
-      { status: 429, category: "RATE_LIMITED", retryable: true, headers: { "Retry-After": "42" }, retryAfterMs: 42_000, body: { error: { message: "secret quota detail" } } },
-      { status: 500, category: "UPSTREAM_ERROR", retryable: true, body: { error: { message: "secret 500 stack" } } },
-      { status: 503, category: "UPSTREAM_ERROR", retryable: true, headers: { "Retry-After": "15" }, retryAfterMs: 15_000, body: { error: { message: "secret 503 detail" } } },
-    ] as const)("classifies HTTP $status read errors into GoogleApiError without exposing upstream bodies or triggering reconnect", async ({ status, category, retryable, body, ...rest }) => {
+    ] as const)("classifies HTTP $status (non-retryable) read errors into GoogleApiError without exposing upstream bodies", async ({ status, category, retryable, body }) => {
       mocks.findGoogleAccount.mockResolvedValue(account({ id: `account-read-${status}` }));
       mocks.fetch
         .mockResolvedValueOnce(tokenOk())
-        .mockResolvedValueOnce(new Response(JSON.stringify(body), { status, headers: "headers" in rest ? rest.headers : undefined }));
+        .mockResolvedValueOnce(new Response(JSON.stringify(body), { status }));
 
       const err = await googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
       expect(err).toBeInstanceOf(GoogleApiError);
@@ -539,35 +535,105 @@ describe("Google API broker", () => {
       expect(apiErr.category).toBe(category);
       expect(apiErr.retryable).toBe(retryable);
       expect(apiErr.mayHaveExecuted).toBe(false);
-      if ("retryAfterMs" in rest) {
-        expect(apiErr.retryAfterMs).toBe(rest.retryAfterMs);
+      expect(apiErr.message).not.toContain("secret");
+      expect(mocks.markGoogleAccountRevoked).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { status: 429, category: "RATE_LIMITED", retryable: true, headers: { "Retry-After": "42" }, retryAfterMs: 42_000, body: { error: { message: "secret quota detail" } } },
+      { status: 500, category: "UPSTREAM_ERROR", retryable: true, body: { error: { message: "secret 500 stack" } } },
+      { status: 503, category: "UPSTREAM_ERROR", retryable: true, headers: { "Retry-After": "15" }, retryAfterMs: 15_000, body: { error: { message: "secret 503 detail" } } },
+    ] as const)("classifies HTTP $status (retryable) read errors into GoogleApiError; exhausts retries and preserves error metadata", async ({ status, category, retryable, body, ...rest }) => {
+      vi.useFakeTimers();
+      vi.spyOn(Math, "random").mockReturnValue(0); // zero jitter → zero backoff delay
+      try {
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: `account-read-retry-${status}` }));
+        const errResponse = () => new Response(JSON.stringify(body), { status, headers: "headers" in rest ? rest.headers : undefined });
+        // 1 token + 3 error responses (exhausts maxAttempts=3 for reads)
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockResolvedValueOnce(errResponse())
+          .mockResolvedValueOnce(errResponse())
+          .mockResolvedValueOnce(errResponse());
+
+        const promise = googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
+        // Advance timers past maximum possible Retry-After delay (3,600,000ms) to cover all retries
+        await vi.advanceTimersByTimeAsync(3_600_001 * 3);
+        const err = await promise;
+        expect(err).toBeInstanceOf(GoogleApiError);
+        expect(err).not.toBeInstanceOf(GoogleAuthorizationError);
+        const apiErr = err as GoogleApiError;
+        expect(apiErr.status).toBe(status);
+        expect(apiErr.category).toBe(category);
+        expect(apiErr.retryable).toBe(retryable);
+        expect(apiErr.mayHaveExecuted).toBe(false);
+        if ("retryAfterMs" in rest) {
+          expect(apiErr.retryAfterMs).toBe(rest.retryAfterMs);
+        }
+        expect(apiErr.message).not.toContain("secret");
+        expect(mocks.markGoogleAccountRevoked).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
       }
+    }, 10_000);
+
+    it("classifies HTTP 401 read errors: evicts token, refreshes, retries once, then throws UPSTREAM_AUTH on second 401", async () => {
+      mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-read-401" }));
+      mocks.fetch
+        .mockResolvedValueOnce(tokenOk())          // initial token fetch
+        .mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: "secret 401" } }), { status: 401 }))  // attempt 1 → 401
+        .mockResolvedValueOnce(tokenOk())          // token refresh after eviction
+        .mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: "secret 401 again" } }), { status: 401 })); // attempt 2 → 401 again → throw
+
+      const err = await googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(GoogleApiError);
+      expect(err).not.toBeInstanceOf(GoogleAuthorizationError);
+      const apiErr = err as GoogleApiError;
+      expect(apiErr.status).toBe(401);
+      expect(apiErr.category).toBe("UPSTREAM_AUTH");
+      expect(apiErr.retryable).toBe(false);
+      expect(apiErr.mayHaveExecuted).toBe(false);
       expect(apiErr.message).not.toContain("secret");
       expect(mocks.markGoogleAccountRevoked).not.toHaveBeenCalled();
     });
 
     it("classifies network failures and invalid JSON responses as GoogleApiError", async () => {
-      mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-net-invalid" }));
-      mocks.fetch
-        .mockResolvedValueOnce(tokenOk())
-        .mockRejectedValueOnce(new TypeError("fetch failed: ECONNRESET"));
+      vi.useFakeTimers();
+      vi.spyOn(Math, "random").mockReturnValue(0); // zero jitter
+      try {
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-net-invalid" }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          // 3 network failures exhaust maxAttempts=3 for reads (backoff is 0 due to Math.random=0)
+          .mockRejectedValueOnce(new TypeError("fetch failed: ECONNRESET"))
+          .mockRejectedValueOnce(new TypeError("fetch failed: ECONNRESET"))
+          .mockRejectedValueOnce(new TypeError("fetch failed: ECONNRESET"));
 
-      const netErr = await googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
-      expect(netErr).toBeInstanceOf(GoogleApiError);
-      expect((netErr as GoogleApiError).category).toBe("NETWORK_ERROR");
-      expect((netErr as GoogleApiError).retryable).toBe(true);
-      expect((netErr as GoogleApiError).mayHaveExecuted).toBe(false);
+        const netPromise = googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
+        // Advance timers to settle zero-delay backoff sleeps between retries
+        await vi.advanceTimersByTimeAsync(10);
+        const netErr = await netPromise;
+        expect(netErr).toBeInstanceOf(GoogleApiError);
+        expect((netErr as GoogleApiError).category).toBe("NETWORK_ERROR");
+        expect((netErr as GoogleApiError).retryable).toBe(true);
+        expect((netErr as GoogleApiError).mayHaveExecuted).toBe(false);
 
-      mocks.fetch.mockResolvedValueOnce(new Response("<html>not json</html>", { status: 200 }));
-      const invalidErr = await googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
-      expect(invalidErr).toBeInstanceOf(GoogleApiError);
-      expect((invalidErr as GoogleApiError).category).toBe("INVALID_RESPONSE");
-      expect((invalidErr as GoogleApiError).status).toBe(200);
-      expect((invalidErr as GoogleApiError).retryable).toBe(false);
+        mocks.fetch.mockResolvedValueOnce(new Response("<html>not json</html>", { status: 200 }));
+        const invalidErr = await googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
+        expect(invalidErr).toBeInstanceOf(GoogleApiError);
+        expect((invalidErr as GoogleApiError).category).toBe("INVALID_RESPONSE");
+        expect((invalidErr as GoogleApiError).status).toBe(200);
+        expect((invalidErr as GoogleApiError).retryable).toBe(false);
+      } finally {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+      }
     });
 
     it("enforces bounded timeouts on accessToken and apiRequest and distinguishes TIMEOUT from API errors", async () => {
       vi.useFakeTimers();
+      vi.spyOn(Math, "random").mockReturnValue(0); // zero jitter so backoff sleeps are 0ms
       try {
         mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-timeout-token" }));
         mocks.fetch.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
@@ -582,15 +648,19 @@ describe("Google API broker", () => {
         expect((tokenErr as GoogleApiError).mayHaveExecuted).toBe(false);
         expect((tokenErr as GoogleApiError).operation).toBe("oauth.token");
 
+        // For the read timeout test, provide 3 hanging fetches (one per retry attempt) so all 3
+        // attempts can be timed out in sequence; advance timers past readMs * 3 to exhaust retries.
+        const hangingFetch = (_url: unknown, init: { signal?: AbortSignal } | undefined) => new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+        });
         mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-timeout-read" }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
-          .mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
-            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
-          }));
+          .mockImplementation(hangingFetch);
 
         const readPromise = googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
-        await vi.advanceTimersByTimeAsync(GOOGLE_API_TIMEOUTS.readMs + 1);
+        // Advance enough for all 3 timeout+backoff cycles (readMs + small buffer for 0ms backoffs)
+        await vi.advanceTimersByTimeAsync((GOOGLE_API_TIMEOUTS.readMs + 1) * 3 + 100);
         const readErr = await readPromise;
         expect(readErr).toBeInstanceOf(GoogleApiError);
         expect((readErr as GoogleApiError).category).toBe("TIMEOUT");
@@ -598,6 +668,7 @@ describe("Google API broker", () => {
         expect((readErr as GoogleApiError).operation).toBe("gmail.search");
       } finally {
         vi.useRealTimers();
+        vi.restoreAllMocks();
       }
     });
 
@@ -731,12 +802,12 @@ describe("Google API broker", () => {
       }
     });
 
-    it("parses HTTP-date Retry-After headers into retryAfterMs", async () => {
-      vi.useFakeTimers();
+    it("parses HTTP-date Retry-After headers into retryAfterMs", async () => {      vi.useFakeTimers();
+      vi.spyOn(Math, "random").mockReturnValue(0); // zero jitter
       try {
         vi.setSystemTime(new Date("2026-11-29T12:00:00.000Z"));
 
-        // Future HTTP-date (+45 seconds)
+        // Future HTTP-date (+45 seconds): retryAfterFloor=45_000 > 25_000 budget → throws immediately
         mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-retry-date-future" }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
@@ -746,16 +817,22 @@ describe("Google API broker", () => {
         expect((futureErr as GoogleApiError).category).toBe("RATE_LIMITED");
         expect((futureErr as GoogleApiError).retryAfterMs).toBe(45_000);
 
-        // Past HTTP-date clamps to 0
+        // Past HTTP-date clamps to 0: retryAfterMs=0, delay=0 → retries fire immediately
         mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-retry-date-past" }));
+        const pastResponse = () => new Response("rate limit", { status: 429, headers: { "Retry-After": "Sun, 29 Nov 2026 11:59:00 GMT" } });
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
-          .mockResolvedValueOnce(new Response("rate limit", { status: 429, headers: { "Retry-After": "Sun, 29 Nov 2026 11:59:00 GMT" } }));
-        const pastErr = await googleBroker.searchGmail("user-1", "personal", "q").catch((e: unknown) => e);
+          .mockResolvedValueOnce(pastResponse())
+          .mockResolvedValueOnce(pastResponse())
+          .mockResolvedValueOnce(pastResponse()); // 3 attempts (exhausts retries)
+        const pastPromise = googleBroker.searchGmail("user-1", "personal", "q").catch((e: unknown) => e);
+        // Advance to allow zero-delay backoff sleeps to settle
+        await vi.advanceTimersByTimeAsync(10);
+        const pastErr = await pastPromise;
         expect(pastErr).toBeInstanceOf(GoogleApiError);
         expect((pastErr as GoogleApiError).retryAfterMs).toBe(0);
 
-        // Far-future HTTP-date (> 1 hour) caps at 3,600,000 ms
+        // Far-future HTTP-date (> 1 hour) caps at 3,600,000 ms → budget exceeded, throws immediately
         mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-retry-date-cap" }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
@@ -765,6 +842,547 @@ describe("Google API broker", () => {
         expect((capErr as GoogleApiError).retryAfterMs).toBe(3_600_000);
       } finally {
         vi.useRealTimers();
+        vi.restoreAllMocks();
+      }
+    });
+  });
+
+  describe("Round 2 — OAuth Refresh Coalescing", () => {
+    const tokenOk = (token = "access-secret") =>
+      new Response(JSON.stringify({ access_token: token, expires_in: 3600 }), { status: 200 });
+
+    it("coalesces 5 concurrent requests for the same account/version into exactly 1 refresh request and populates tokenCache", async () => {
+      mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-coalesce-5", updatedAt: new Date("2026-02-01T00:00:00.000Z") }));
+
+      let tokenCalls = 0;
+      let resolveToken!: (res: Response) => void;
+      const tokenGate = new Promise<Response>((resolve) => { resolveToken = resolve; });
+
+      mocks.fetch.mockImplementation((url: string | URL) => {
+        if (String(url).includes("oauth2.googleapis.com/token")) {
+          tokenCalls++;
+          return tokenGate;
+        }
+        return Promise.resolve(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
+      });
+
+      const requests = Array.from({ length: 5 }, (_, i) =>
+        googleBroker.searchGmail("user-1", "personal", `q-${i}`),
+      );
+
+      await vi.waitFor(() => expect(tokenCalls).toBe(1));
+      resolveToken(tokenOk("coalesced-token-1"));
+
+      await Promise.all(requests);
+      expect(tokenCalls).toBe(1);
+      // 1 token fetch + 5 gmail.search fetches
+      expect(mocks.fetch).toHaveBeenCalledTimes(6);
+
+      // Subsequent request reuses tokenCache without another refresh
+      await googleBroker.searchGmail("user-1", "personal", "q-cached");
+      expect(tokenCalls).toBe(1);
+      expect(mocks.fetch).toHaveBeenCalledTimes(7);
+      expect(mocks.fetch.mock.calls[6][1].headers.Authorization).toBe("Bearer coalesced-token-1");
+    });
+
+    it("triggers independent refreshes for concurrent requests on different accounts", async () => {
+      const acctA = account({ id: "account-iso-a", userId: "user-a", updatedAt: new Date("2026-02-01T00:00:00.000Z") });
+      const acctB = account({ id: "account-iso-b", userId: "user-b", updatedAt: new Date("2026-02-01T00:00:00.000Z") });
+      mocks.findGoogleAccount.mockImplementation(async (userId: string) => (userId === "user-a" ? acctA : acctB));
+
+      let tokenCalls = 0;
+      mocks.fetch.mockImplementation((url: string | URL, init?: RequestInit) => {
+        if (String(url).includes("oauth2.googleapis.com/token")) {
+          tokenCalls++;
+          const token = tokenCalls === 1 ? "token-for-a" : "token-for-b";
+          return Promise.resolve(tokenOk(token));
+        }
+        return Promise.resolve(new Response(JSON.stringify({ messages: [], auth: init?.headers }), { status: 200 }));
+      });
+
+      const [resA, resB] = await Promise.all([
+        googleBroker.searchGmail("user-a", "personal", "a"),
+        googleBroker.searchGmail("user-b", "personal", "b"),
+      ]);
+
+      expect(tokenCalls).toBe(2);
+      expect(resA).toBeDefined();
+      expect(resB).toBeDefined();
+
+      // Verify neither user received the other's token
+      const apiCalls = mocks.fetch.mock.calls.filter(([url]) => !String(url).includes("oauth2.googleapis.com/token"));
+      const authHeaders = apiCalls.map(([, init]) => (init?.headers as Record<string, string>)?.Authorization);
+      expect(authHeaders).toContain("Bearer token-for-a");
+      expect(authHeaders).toContain("Bearer token-for-b");
+    });
+
+    it("removes rejected refresh promises from refreshInFlight so subsequent requests retry", async () => {
+      mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-refresh-reject", updatedAt: new Date("2026-02-01T00:00:00.000Z") }));
+
+      mocks.fetch
+        .mockResolvedValueOnce(new Response("upstream down", { status: 503 }))
+        .mockResolvedValueOnce(tokenOk("recovered-token"))
+        .mockResolvedValueOnce(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
+
+      await expect(googleBroker.searchGmail("user-1", "personal", "first")).rejects.toBeInstanceOf(GoogleApiError);
+      await googleBroker.searchGmail("user-1", "personal", "second");
+      expect(mocks.fetch).toHaveBeenCalledTimes(3);
+      expect(mocks.fetch.mock.calls[2][1].headers.Authorization).toBe("Bearer recovered-token");
+    });
+
+    it("does not reuse stale refresh promises after account replacement and prevents stale overwrites in tokenCache", async () => {
+      const v1 = new Date("2026-02-01T00:00:00.000Z");
+      const v2 = new Date("2026-02-01T01:00:00.000Z");
+      const acctV1 = account({ id: "account-version-race", updatedAt: v1 });
+      const acctV2 = account({ id: "account-version-race", updatedAt: v2 });
+
+      let currentAccount = acctV1;
+      mocks.findGoogleAccount.mockImplementation(async () => currentAccount);
+
+      let resolveV1!: (res: Response) => void;
+      const v1Gate = new Promise<Response>((resolve) => { resolveV1 = resolve; });
+      let tokenCall = 0;
+
+      mocks.fetch.mockImplementation((url: string | URL) => {
+        if (String(url).includes("oauth2.googleapis.com/token")) {
+          tokenCall++;
+          if (tokenCall === 1) return v1Gate;
+          return Promise.resolve(tokenOk("fresh-v2-token"));
+        }
+        return Promise.resolve(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
+      });
+
+      // Start v1 refresh (stays pending)
+      const p1 = googleBroker.searchGmail("user-1", "personal", "v1").catch((e: unknown) => e);
+      await vi.waitFor(() => expect(tokenCall).toBe(1));
+
+      // Account is replaced in place (newer updatedAt -> new accountVersion)
+      currentAccount = acctV2;
+      await googleBroker.searchGmail("user-1", "personal", "v2");
+      expect(tokenCall).toBe(2);
+
+      // Now stale v1 refresh resolves after v2 already populated tokenCache
+      resolveV1(tokenOk("stale-v1-token"));
+      await p1;
+
+      // Subsequent v2 read MUST still get fresh-v2-token, not stale-v1-token
+      await googleBroker.searchGmail("user-1", "personal", "v2-again");
+      expect(tokenCall).toBe(2);
+      const lastCall = lastFetchCall();
+      expect(lastCall[1].headers.Authorization).toBe("Bearer fresh-v2-token");
+    });
+
+    it("stops an aborted caller's wait during shared refresh while other callers complete and cleans up abort listeners", async () => {
+      mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-shared-abort", updatedAt: new Date("2026-02-01T00:00:00.000Z") }));
+
+      let tokenCalls = 0;
+      let resolveToken!: (res: Response) => void;
+      const tokenGate = new Promise<Response>((resolve) => { resolveToken = resolve; });
+
+      mocks.fetch.mockImplementation((url: string | URL) => {
+        if (String(url).includes("oauth2.googleapis.com/token")) {
+          tokenCalls++;
+          return tokenGate;
+        }
+        return Promise.resolve(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
+      });
+
+      const abortedCaller = new AbortController();
+      const healthyCaller = new AbortController();
+      const healthyRemoveSpy = vi.spyOn(healthyCaller.signal, "removeEventListener");
+
+      const pAborted = googleBroker.searchGmail("user-1", "personal", "aborted", 10, undefined, abortedCaller.signal).catch((e: unknown) => e);
+      const pHealthy = googleBroker.searchGmail("user-1", "personal", "healthy", 10, undefined, healthyCaller.signal);
+
+      await vi.waitFor(() => expect(tokenCalls).toBe(1));
+
+      // Abort only the first caller while the shared refresh is still pending
+      abortedCaller.abort();
+      const abortedErr = await pAborted;
+      expect(abortedErr).toBeInstanceOf(DOMException);
+      expect((abortedErr as DOMException).name).toBe("AbortError");
+
+      // Shared refresh was NOT cancelled: resolving it completes the other caller
+      resolveToken(tokenOk("shared-ok-token"));
+      await expect(pHealthy).resolves.toEqual({ messages: [] });
+      expect(tokenCalls).toBe(1);
+      expect(lastFetchCall()[1].headers.Authorization).toBe("Bearer shared-ok-token");
+      expect(healthyRemoveSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+    });
+  });
+
+  describe("Round 2 — Safe Retries for Eligible Read Operations", () => {
+    const tokenOk = () => new Response(JSON.stringify({ access_token: "access-secret", expires_in: 3600 }), { status: 200 });
+    const readOps = [
+      { name: "gmail.search", run: () => googleBroker.searchGmail("user-1", "personal", "hello"), okBody: () => JSON.stringify({ messages: [] }) },
+      { name: "gmail.get", run: () => googleBroker.getGmailMessage("user-1", "personal", "msg-1"), okBody: () => JSON.stringify({ id: "msg-1" }) },
+      { name: "calendar.list", run: () => googleBroker.listCalendarEvents("user-1", "personal"), okBody: () => JSON.stringify({ items: [] }) },
+      { name: "calendar.get", run: () => googleBroker.getCalendarEvent("user-1", "personal", "ev-1"), okBody: () => JSON.stringify({ id: "ev-1" }) },
+      { name: "docs.search", run: () => googleBroker.searchDocuments("user-1", "personal", "notes"), okBody: () => JSON.stringify({ files: [] }) },
+      { name: "docs.get", run: () => googleBroker.getDocument("user-1", "personal", "doc-1"), okBody: () => JSON.stringify({ documentId: "doc-1" }) },
+      { name: "docs.export", run: () => googleBroker.exportDocument("user-1", "personal", "doc-1"), okBody: () => "plain text" },
+    ] as const;
+
+    it.each(readOps)("retries $name on 429, 503, NETWORK_ERROR, and TIMEOUT (within budget) and succeeds", async (op) => {
+      vi.useFakeTimers();
+      vi.spyOn(Math, "random").mockReturnValue(0.5); // deterministic 50% jitter
+      try {
+        // 1. 429 -> success
+        mocks.fetch.mockReset();
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: `acct-retry-429-${op.name}` }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockResolvedValueOnce(new Response("rate limited", { status: 429 }))
+          .mockResolvedValueOnce(new Response(op.okBody(), { status: 200 }));
+        const p429 = op.run();
+        await vi.advanceTimersByTimeAsync(500);
+        await expect(p429).resolves.toBeDefined();
+        expect(mocks.fetch).toHaveBeenCalledTimes(3);
+
+        // 2. 503 -> success
+        mocks.fetch.mockReset();
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: `acct-retry-503-${op.name}` }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockResolvedValueOnce(new Response("unavailable", { status: 503 }))
+          .mockResolvedValueOnce(new Response(op.okBody(), { status: 200 }));
+        const p503 = op.run();
+        await vi.advanceTimersByTimeAsync(500);
+        await expect(p503).resolves.toBeDefined();
+        expect(mocks.fetch).toHaveBeenCalledTimes(3);
+
+        // 3. Network failure -> success
+        mocks.fetch.mockReset();
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: `acct-retry-net-${op.name}` }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockRejectedValueOnce(new TypeError("ECONNRESET"))
+          .mockResolvedValueOnce(new Response(op.okBody(), { status: 200 }));
+        const pNet = op.run();
+        await vi.advanceTimersByTimeAsync(500);
+        await expect(pNet).resolves.toBeDefined();
+        expect(mocks.fetch).toHaveBeenCalledTimes(3);
+
+        // 4. Timeout -> success (15s timeout + 250ms backoff = 15.25s < 25s budget)
+        mocks.fetch.mockReset();
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: `acct-retry-timeout-${op.name}` }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+          }))
+          .mockResolvedValueOnce(new Response(op.okBody(), { status: 200 }));
+        const pTimeout = op.run();
+        await vi.advanceTimersByTimeAsync(GOOGLE_API_TIMEOUTS.readMs + 500);
+        await expect(pTimeout).resolves.toBeDefined();
+        expect(mocks.fetch).toHaveBeenCalledTimes(3);
+      } finally {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+      }
+    });
+
+    it("honors Retry-After seconds and HTTP-date as minimum delay floors, caps at 2 retries, and respects 25s budget", async () => {
+      vi.useFakeTimers();
+      vi.spyOn(Math, "random").mockReturnValue(0);
+      try {
+        vi.setSystemTime(new Date("2026-11-29T12:00:00.000Z"));
+
+        // Retry-After seconds (2s)
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-retry-after-sec" }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockResolvedValueOnce(new Response("slow down", { status: 429, headers: { "Retry-After": "2" } }))
+          .mockResolvedValueOnce(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
+
+        const pSec = googleBroker.searchGmail("user-1", "personal", "sec");
+        await vi.advanceTimersByTimeAsync(1999);
+        expect(mocks.fetch).toHaveBeenCalledTimes(2); // still sleeping
+        await vi.advanceTimersByTimeAsync(1);
+        await expect(pSec).resolves.toEqual({ messages: [] });
+        expect(mocks.fetch).toHaveBeenCalledTimes(3);
+
+        // Retry-After HTTP-date (+3s)
+        vi.setSystemTime(new Date("2026-11-29T12:00:00.000Z"));
+        mocks.fetch.mockReset();
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-retry-after-httpdate" }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockResolvedValueOnce(new Response("slow down", { status: 503, headers: { "Retry-After": "Sun, 29 Nov 2026 12:00:03 GMT" } }))
+          .mockResolvedValueOnce(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
+
+        const pDate = googleBroker.searchGmail("user-1", "personal", "date");
+        await vi.advanceTimersByTimeAsync(2999);
+        expect(mocks.fetch).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(1);
+        await expect(pDate).resolves.toEqual({ messages: [] });
+
+        // Max 2 retries (3 attempts total)
+        mocks.fetch.mockReset();
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-max-2-retries" }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockResolvedValueOnce(new Response("err1", { status: 503 }))
+          .mockResolvedValueOnce(new Response("err2", { status: 503 }))
+          .mockResolvedValueOnce(new Response("err3", { status: 503 }))
+          .mockResolvedValueOnce(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
+
+        const pMax = googleBroker.searchGmail("user-1", "personal", "max").catch((e: unknown) => e);
+        await vi.advanceTimersByTimeAsync(100);
+        const maxErr = await pMax;
+        expect(maxErr).toBeInstanceOf(GoogleApiError);
+        expect((maxErr as GoogleApiError).status).toBe(503);
+        expect(mocks.fetch).toHaveBeenCalledTimes(4); // 1 token + 3 attempts
+
+        // Total 25s retry budget respected (Retry-After: 26s exceeds budget on attempt 1 -> no retry)
+        mocks.fetch.mockReset();
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-budget-cap" }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockResolvedValueOnce(new Response("quota", { status: 429, headers: { "Retry-After": "26" } }));
+        const budgetErr = await googleBroker.searchGmail("user-1", "personal", "budget").catch((e: unknown) => e);
+        expect(budgetErr).toBeInstanceOf(GoogleApiError);
+        expect((budgetErr as GoogleApiError).category).toBe("RATE_LIMITED");
+        expect((budgetErr as GoogleApiError).status).toBe(429);
+        expect(mocks.fetch).toHaveBeenCalledTimes(2); // 1 token + 1 attempt
+      } finally {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+      }
+    });
+
+    it.each([400, 403, 404])("does not retry permanent HTTP %i errors", async (status) => {
+      mocks.findGoogleAccount.mockResolvedValue(account({ id: `acct-perm-${status}` }));
+      mocks.fetch
+        .mockResolvedValueOnce(tokenOk())
+        .mockResolvedValueOnce(new Response("client error", { status }));
+      const err = await googleBroker.searchGmail("user-1", "personal", "perm").catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(GoogleApiError);
+      expect((err as GoogleApiError).status).toBe(status);
+      expect((err as GoogleApiError).retryable).toBe(false);
+      expect(mocks.fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("immediately stops retries when callerSignal aborts during backoff sleep", async () => {
+      vi.useFakeTimers();
+      vi.spyOn(Math, "random").mockReturnValue(1); // 500ms backoff
+      try {
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-abort-backoff" }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockResolvedValueOnce(new Response("err", { status: 503 }));
+
+        const caller = new AbortController();
+        const promise = googleBroker.searchGmail("user-1", "personal", "abort", 10, undefined, caller.signal).catch((e: unknown) => e);
+        await vi.waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(2));
+
+        // Abort while sleeping in backoff (before 500ms elapses)
+        caller.abort();
+        const err = await promise;
+        expect(err).toBeInstanceOf(DOMException);
+        expect((err as DOMException).name).toBe("AbortError");
+        expect(mocks.fetch).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+      }
+    });
+  });
+
+  describe("Round 2 — HTTP 401 Recovery & Write Safety", () => {
+    const tokenOk = (token = "access-secret") =>
+      new Response(JSON.stringify({ access_token: token, expires_in: 3600 }), { status: 200 });
+
+    it("evicts cached token on 401, fetches a fresh token, and retries the read exactly once", async () => {
+      mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-401-recover" }));
+      mocks.fetch
+        .mockResolvedValueOnce(tokenOk("stale-token"))
+        .mockResolvedValueOnce(new Response("unauthorized", { status: 401 }))
+        .mockResolvedValueOnce(tokenOk("fresh-token"))
+        .mockResolvedValueOnce(new Response(JSON.stringify({ messages: [{ id: "m1" }] }), { status: 200 }));
+
+      const res = await googleBroker.searchGmail("user-1", "personal", "hello");
+      expect(res).toEqual({ messages: [{ id: "m1" }] });
+      expect(mocks.fetch).toHaveBeenCalledTimes(4);
+      expect(mocks.fetch.mock.calls[1][1].headers.Authorization).toBe("Bearer stale-token");
+      expect(mocks.fetch.mock.calls[3][1].headers.Authorization).toBe("Bearer fresh-token");
+    });
+
+    it("coalesces concurrent 401 responses into a single token refresh without a refresh storm", async () => {
+      mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-401-concurrent", updatedAt: new Date("2026-02-01T00:00:00.000Z") }));
+
+      let tokenCalls = 0;
+      const apiCallsByToken: string[] = [];
+      let resolveSecondToken!: (res: Response) => void;
+      const secondTokenGate = new Promise<Response>((resolve) => { resolveSecondToken = resolve; });
+
+      mocks.fetch.mockImplementation((url: string | URL, init?: RequestInit) => {
+        if (String(url).includes("oauth2.googleapis.com/token")) {
+          tokenCalls++;
+          if (tokenCalls === 1) return Promise.resolve(tokenOk("old-token"));
+          return secondTokenGate;
+        }
+        const auth = (init?.headers as Record<string, string>)?.Authorization ?? "";
+        apiCallsByToken.push(auth);
+        if (auth === "Bearer old-token") {
+          return Promise.resolve(new Response("expired", { status: 401 }));
+        }
+        return Promise.resolve(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
+      });
+
+      // Prime cache with old-token
+      // Wait: both concurrent requests start with old-token, both get 401
+      const p1 = googleBroker.searchGmail("user-1", "personal", "q1");
+      const p2 = googleBroker.searchGmail("user-1", "personal", "q2");
+
+      await vi.waitFor(() => expect(tokenCalls).toBe(2));
+      resolveSecondToken(tokenOk("new-coalesced-token"));
+
+      await Promise.all([p1, p2]);
+      expect(tokenCalls).toBe(2); // 1 initial + 1 coalesced 401 refresh
+      expect(apiCallsByToken.filter((a) => a === "Bearer new-coalesced-token").length).toBe(2);
+    });
+
+    it("evicts cached token on 401 for write operations without retrying or resending writes", async () => {
+      const writeOps = [
+        { name: "gmail.send", run: () => googleBroker.sendGmail("user-1", "personal", { to: "a@example.com", subject: "Hi", body: "Body" }) },
+        { name: "calendar.create", run: () => googleBroker.createCalendarEvent("user-1", "personal", { summary: "Sync" }) },
+        { name: "docs.create", run: () => googleBroker.createDocument("user-1", "personal", "Notes") },
+        { name: "docs.insert", run: () => googleBroker.insertDocumentText("user-1", "personal", "doc-1", "Hello") },
+      ] as const;
+
+      for (const op of writeOps) {
+        mocks.fetch.mockReset();
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: `acct-write-401-${op.name}` }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk("cached-write-token"))
+          .mockResolvedValueOnce(new Response("unauthorized", { status: 401 }));
+
+        const err = await op.run().catch((e: unknown) => e);
+        expect(err, op.name).toBeInstanceOf(GoogleApiError);
+        expect((err as GoogleApiError).status, op.name).toBe(401);
+        expect((err as GoogleApiError).category, op.name).toBe("UPSTREAM_AUTH");
+        expect((err as GoogleApiError).mayHaveExecuted, op.name).toBe(false);
+        expect(mocks.fetch).toHaveBeenCalledTimes(2); // 1 token + 1 write attempt, never retried
+
+        // Verify token was evicted (next read must re-fetch token)
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk("refreshed-after-write-401"))
+          .mockResolvedValueOnce(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
+        await googleBroker.searchGmail("user-1", "personal", "check");
+        expect(mocks.fetch).toHaveBeenCalledTimes(4);
+      }
+    });
+
+    it("does not trigger another refresh on a second 401 and evicts the second rejected token", async () => {
+      mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-401-twice-evict" }));
+      mocks.fetch
+        .mockResolvedValueOnce(tokenOk("tok-1"))
+        .mockResolvedValueOnce(new Response("unauthorized 1", { status: 401 }))
+        .mockResolvedValueOnce(tokenOk("tok-2"))
+        .mockResolvedValueOnce(new Response("unauthorized 2", { status: 401 }));
+
+      const err = await googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(GoogleApiError);
+      expect((err as GoogleApiError).status).toBe(401);
+      expect((err as GoogleApiError).category).toBe("UPSTREAM_AUTH");
+      // 1st token + 1st API (401) + 2nd token + 2nd API (401) = 4 fetches (no 3rd refresh)
+      expect(mocks.fetch).toHaveBeenCalledTimes(4);
+
+      // tok-2 was evicted on the second 401, so the next request must refresh again
+      mocks.fetch
+        .mockResolvedValueOnce(tokenOk("tok-3"))
+        .mockResolvedValueOnce(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
+      await googleBroker.searchGmail("user-1", "personal", "after");
+      expect(mocks.fetch).toHaveBeenCalledTimes(6);
+      expect(lastFetchCall()[1].headers.Authorization).toBe("Bearer tok-3");
+    });
+
+    it("second 401 never evicts a newer cached token belonging to another concurrent refresh", async () => {
+      const v1 = new Date("2026-02-01T00:00:00.000Z");
+      const v2 = new Date("2026-02-01T01:00:00.000Z");
+      let currentAccount = account({ id: "acct-401-newer-preserved", updatedAt: v1 });
+      mocks.findGoogleAccount.mockImplementation(async () => currentAccount);
+
+      let tokenCalls = 0;
+      let resolveSecond401!: (res: Response) => void;
+      const second401Gate = new Promise<Response>((resolve) => { resolveSecond401 = resolve; });
+
+      mocks.fetch.mockImplementation((url: string | URL, init?: RequestInit) => {
+        if (String(url).includes("oauth2.googleapis.com/token")) {
+          tokenCalls++;
+          if (tokenCalls === 1) return Promise.resolve(tokenOk("tok-v1-a"));
+          if (tokenCalls === 2) return Promise.resolve(tokenOk("tok-v1-b"));
+          return Promise.resolve(tokenOk("tok-v2-newer"));
+        }
+        const auth = (init?.headers as Record<string, string>)?.Authorization;
+        if (auth === "Bearer tok-v1-a") {
+          return Promise.resolve(new Response("unauthorized 1", { status: 401 }));
+        }
+        if (auth === "Bearer tok-v1-b") {
+          return second401Gate;
+        }
+        return Promise.resolve(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
+      });
+
+      const pA = googleBroker.searchGmail("user-1", "personal", "req-a").catch((e: unknown) => e);
+      await vi.waitFor(() => expect(tokenCalls).toBe(2));
+
+      // Account updates to v2 and a concurrent request populates tokenCache with tok-v2-newer
+      currentAccount = account({ id: "acct-401-newer-preserved", updatedAt: v2 });
+      await googleBroker.searchGmail("user-1", "personal", "req-b");
+      expect(tokenCalls).toBe(3);
+
+      // Now request A's second attempt fails with 401; it must NOT evict tok-v2-newer
+      resolveSecond401(new Response("unauthorized 2", { status: 401 }));
+      const errA = await pA;
+      expect(errA).toBeInstanceOf(GoogleApiError);
+      expect((errA as GoogleApiError).status).toBe(401);
+
+      // Subsequent v2 request reuses tok-v2-newer without another refresh
+      await googleBroker.searchGmail("user-1", "personal", "req-c");
+      expect(tokenCalls).toBe(3);
+      expect(lastFetchCall()[1].headers.Authorization).toBe("Bearer tok-v2-newer");
+    });
+
+    it("401 followed by 503 respects the retry budget", async () => {
+      vi.useFakeTimers();
+      vi.spyOn(Math, "random").mockReturnValue(0);
+      try {
+        // Attempt budget: 1st attempt 401 -> refresh -> 2nd attempt 503 -> retry -> 3rd attempt 503 -> throws (maxAttempts=3)
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-401-then-503-attempts" }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk("tok-1"))
+          .mockResolvedValueOnce(new Response("unauthorized", { status: 401 }))
+          .mockResolvedValueOnce(tokenOk("tok-2"))
+          .mockResolvedValueOnce(new Response("unavailable 1", { status: 503 }))
+          .mockResolvedValueOnce(new Response("unavailable 2", { status: 503 }))
+          .mockResolvedValueOnce(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
+
+        const pAttempts = googleBroker.searchGmail("user-1", "personal", "budget-attempts").catch((e: unknown) => e);
+        await vi.advanceTimersByTimeAsync(100);
+        const errAttempts = await pAttempts;
+        expect(errAttempts).toBeInstanceOf(GoogleApiError);
+        expect((errAttempts as GoogleApiError).status).toBe(503);
+        // 2 token fetches + 3 API attempts (401, 503, 503) = 5 fetches
+        expect(mocks.fetch).toHaveBeenCalledTimes(5);
+
+        // Time budget: 401 -> refresh -> 503 with Retry-After: 26s (> 25s budget) -> throws immediately
+        mocks.fetch.mockReset();
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-401-then-503-time" }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk("tok-a"))
+          .mockResolvedValueOnce(new Response("unauthorized", { status: 401 }))
+          .mockResolvedValueOnce(tokenOk("tok-b"))
+          .mockResolvedValueOnce(new Response("unavailable", { status: 503, headers: { "Retry-After": "26" } }));
+
+        const errTime = await googleBroker.searchGmail("user-1", "personal", "budget-time").catch((e: unknown) => e);
+        expect(errTime).toBeInstanceOf(GoogleApiError);
+        expect((errTime as GoogleApiError).status).toBe(503);
+        expect(mocks.fetch).toHaveBeenCalledTimes(4);
+      } finally {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
       }
     });
   });
