@@ -69,7 +69,11 @@ export async function POST(request: Request, context: RouteContext) {
     }
     if (error instanceof Error && error.message === "CONFIRMATION_EXECUTION_FAILED") {
       const approval = (await listGoogleWriteApprovals({ userId: user.id, conversationId })).find((item) => item.approvalId === approvalId);
-      return NextResponse.json({ status: approval?.status ?? "uncertain", error: "The operation could not be verified. Check the Google account before trying again." }, { status: 502 });
+      const status = approval?.status ?? "uncertain";
+      const message = status === "failed"
+        ? "The Google operation was rejected and did not execute."
+        : "The operation could not be verified. Check the Google account before trying again.";
+      return NextResponse.json({ status, error: message }, { status: 502 });
     }
     if (error instanceof Error && (error.message.startsWith("This approval") || error.message.startsWith("Account mismatch") || error.message.startsWith("Write confirmations"))) {
       const approval = (await listGoogleWriteApprovals({ userId: user.id, conversationId })).find((item) => item.approvalId === approvalId);

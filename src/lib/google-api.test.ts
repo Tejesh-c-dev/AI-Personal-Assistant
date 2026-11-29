@@ -6,7 +6,7 @@ vi.mock("./auth", () => ({ findGoogleAccount: mocks.findGoogleAccount, markGoogl
 vi.mock("./google-token-crypto", () => ({ decryptGoogleRefreshToken: mocks.decrypt }));
 vi.mock("./db", () => ({ getDatabase: () => ({ insert: () => ({ values: mocks.insertValues }), update: () => ({ set: () => ({ where: () => ({ returning: mocks.returning }) }) }) }) }));
 
-import { GoogleAuthorizationError, GoogleInputValidationError, encodeMimeSubject, encodeMimeHeaderWords, hasAsciiControlChars, isValidRecipientAddress, googleBroker, googleReadBroker, issueGoogleCapability, issueGoogleProposalCapability, verifyGoogleCapability, verifyGoogleProposalCapability } from "./google-api";
+import { GoogleApiError, GOOGLE_API_TIMEOUTS, GoogleAuthorizationError, GoogleInputValidationError, encodeMimeSubject, encodeMimeHeaderWords, hasAsciiControlChars, isValidRecipientAddress, googleBroker, googleReadBroker, issueGoogleCapability, issueGoogleProposalCapability, verifyGoogleCapability, verifyGoogleProposalCapability } from "./google-api";
 
 const lastFetchCall = () => {
   const apiCall = mocks.fetch.mock.calls.at(-1);
@@ -511,6 +511,260 @@ describe("Google API broker", () => {
       const words = encoded.split("\r\n ");
       for (const word of words) {
         expect(word.length).toBeLessThanOrEqual(75);
+      }
+    });
+  });
+
+  describe("Google API Error Classification, Timeouts & Write Safety", () => {
+    const tokenOk = () => new Response(JSON.stringify({ access_token: "access-secret", expires_in: 3600 }), { status: 200 });
+
+    it.each([
+      { status: 401, category: "UPSTREAM_AUTH", retryable: false, body: { error: { message: "secret upstream 401 token leak" } } },
+      { status: 403, category: "UPSTREAM_PERMISSION", retryable: false, body: { error: { message: "secret upstream 403 detail" } } },
+      { status: 404, category: "NOT_FOUND", retryable: false, body: { error: { message: "secret upstream 404 detail" } } },
+      { status: 429, category: "RATE_LIMITED", retryable: true, headers: { "Retry-After": "42" }, retryAfterMs: 42_000, body: { error: { message: "secret quota detail" } } },
+      { status: 500, category: "UPSTREAM_ERROR", retryable: true, body: { error: { message: "secret 500 stack" } } },
+      { status: 503, category: "UPSTREAM_ERROR", retryable: true, headers: { "Retry-After": "15" }, retryAfterMs: 15_000, body: { error: { message: "secret 503 detail" } } },
+    ] as const)("classifies HTTP $status read errors into GoogleApiError without exposing upstream bodies or triggering reconnect", async ({ status, category, retryable, body, ...rest }) => {
+      mocks.findGoogleAccount.mockResolvedValue(account({ id: `account-read-${status}` }));
+      mocks.fetch
+        .mockResolvedValueOnce(tokenOk())
+        .mockResolvedValueOnce(new Response(JSON.stringify(body), { status, headers: "headers" in rest ? rest.headers : undefined }));
+
+      const err = await googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(GoogleApiError);
+      expect(err).not.toBeInstanceOf(GoogleAuthorizationError);
+      const apiErr = err as GoogleApiError;
+      expect(apiErr.status).toBe(status);
+      expect(apiErr.category).toBe(category);
+      expect(apiErr.retryable).toBe(retryable);
+      expect(apiErr.mayHaveExecuted).toBe(false);
+      if ("retryAfterMs" in rest) {
+        expect(apiErr.retryAfterMs).toBe(rest.retryAfterMs);
+      }
+      expect(apiErr.message).not.toContain("secret");
+      expect(mocks.markGoogleAccountRevoked).not.toHaveBeenCalled();
+    });
+
+    it("classifies network failures and invalid JSON responses as GoogleApiError", async () => {
+      mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-net-invalid" }));
+      mocks.fetch
+        .mockResolvedValueOnce(tokenOk())
+        .mockRejectedValueOnce(new TypeError("fetch failed: ECONNRESET"));
+
+      const netErr = await googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
+      expect(netErr).toBeInstanceOf(GoogleApiError);
+      expect((netErr as GoogleApiError).category).toBe("NETWORK_ERROR");
+      expect((netErr as GoogleApiError).retryable).toBe(true);
+      expect((netErr as GoogleApiError).mayHaveExecuted).toBe(false);
+
+      mocks.fetch.mockResolvedValueOnce(new Response("<html>not json</html>", { status: 200 }));
+      const invalidErr = await googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
+      expect(invalidErr).toBeInstanceOf(GoogleApiError);
+      expect((invalidErr as GoogleApiError).category).toBe("INVALID_RESPONSE");
+      expect((invalidErr as GoogleApiError).status).toBe(200);
+      expect((invalidErr as GoogleApiError).retryable).toBe(false);
+    });
+
+    it("enforces bounded timeouts on accessToken and apiRequest and distinguishes TIMEOUT from API errors", async () => {
+      vi.useFakeTimers();
+      try {
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-timeout-token" }));
+        mocks.fetch.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+        }));
+
+        const tokenPromise = googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
+        await vi.advanceTimersByTimeAsync(GOOGLE_API_TIMEOUTS.tokenMs + 1);
+        const tokenErr = await tokenPromise;
+        expect(tokenErr).toBeInstanceOf(GoogleApiError);
+        expect((tokenErr as GoogleApiError).category).toBe("TIMEOUT");
+        expect((tokenErr as GoogleApiError).mayHaveExecuted).toBe(false);
+        expect((tokenErr as GoogleApiError).operation).toBe("oauth.token");
+
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-timeout-read" }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+          }));
+
+        const readPromise = googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
+        await vi.advanceTimersByTimeAsync(GOOGLE_API_TIMEOUTS.readMs + 1);
+        const readErr = await readPromise;
+        expect(readErr).toBeInstanceOf(GoogleApiError);
+        expect((readErr as GoogleApiError).category).toBe("TIMEOUT");
+        expect((readErr as GoogleApiError).mayHaveExecuted).toBe(false);
+        expect((readErr as GoogleApiError).operation).toBe("gmail.search");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("propagates caller cancellation signals to fetch and cleans up abort listeners", async () => {
+      mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-cancel-signal" }));
+      const caller = new AbortController();
+      const removeSpy = vi.spyOn(caller.signal, "removeEventListener");
+
+      mocks.fetch
+        .mockResolvedValueOnce(tokenOk())
+        .mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+        }));
+
+      const promise = googleBroker.searchGmail("user-1", "personal", "hello", 10, undefined, caller.signal).catch((e: unknown) => e);
+      await vi.waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(2));
+      caller.abort();
+      const err = await promise;
+      expect(err).toBeInstanceOf(DOMException);
+      expect((err as DOMException).name).toBe("AbortError");
+      expect(err).not.toBeInstanceOf(GoogleApiError);
+      expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+    });
+
+    it("never automatically retries write operations and sets mayHaveExecuted accurately", async () => {
+      const writeOps = [
+        { name: "gmail.send", run: () => googleBroker.sendGmail("user-1", "personal", { to: "a@example.com", subject: "Hi", body: "Body" }) },
+        { name: "calendar.create", run: () => googleBroker.createCalendarEvent("user-1", "personal", { summary: "Sync" }) },
+        { name: "docs.create", run: () => googleBroker.createDocument("user-1", "personal", "Notes") },
+        { name: "docs.insert", run: () => googleBroker.insertDocumentText("user-1", "personal", "doc-1", "Hello") },
+      ] as const;
+
+      for (const op of writeOps) {
+        // 503 -> mayHaveExecuted: true, retryable: false, fetch called once for token + once for write
+        mocks.fetch.mockReset();
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: `account-write-503-${op.name}` }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockResolvedValueOnce(new Response("unavailable", { status: 503 }));
+
+        const err503 = await op.run().catch((e: unknown) => e);
+        expect(err503, op.name).toBeInstanceOf(GoogleApiError);
+        expect((err503 as GoogleApiError).mayHaveExecuted, op.name).toBe(true);
+        expect((err503 as GoogleApiError).retryable, op.name).toBe(false);
+        expect(mocks.fetch).toHaveBeenCalledTimes(2);
+
+        // 429 -> definitive rejection: mayHaveExecuted: false, retryable: false, never retried
+        mocks.fetch.mockReset();
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: `account-write-429-${op.name}` }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockResolvedValueOnce(new Response("rate limit", { status: 429, headers: { "Retry-After": "10" } }));
+
+        const err429 = await op.run().catch((e: unknown) => e);
+        expect(err429, op.name).toBeInstanceOf(GoogleApiError);
+        expect((err429 as GoogleApiError).mayHaveExecuted, op.name).toBe(false);
+        expect((err429 as GoogleApiError).retryable, op.name).toBe(false);
+        expect(mocks.fetch).toHaveBeenCalledTimes(2);
+      }
+    });
+
+    it("marks timed-out writes as mayHaveExecuted: true and never retries them", async () => {
+      vi.useFakeTimers();
+      try {
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-write-timeout" }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+          }));
+
+        const promise = googleBroker.sendGmail("user-1", "personal", { to: "a@example.com", subject: "Hi", body: "Body" }).catch((e: unknown) => e);
+        await vi.advanceTimersByTimeAsync(GOOGLE_API_TIMEOUTS.writeMs + 1);
+        const err = await promise;
+        expect(err).toBeInstanceOf(GoogleApiError);
+        expect((err as GoogleApiError).category).toBe("TIMEOUT");
+        expect((err as GoogleApiError).mayHaveExecuted).toBe(true);
+        expect((err as GoogleApiError).retryable).toBe(false);
+        expect(mocks.fetch).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("marks NETWORK_ERROR on write operations as mayHaveExecuted: true and never retries them", async () => {
+      const writeOps = [
+        { name: "gmail.send", run: () => googleBroker.sendGmail("user-1", "personal", { to: "a@example.com", subject: "Hi", body: "Body" }) },
+        { name: "calendar.create", run: () => googleBroker.createCalendarEvent("user-1", "personal", { summary: "Sync" }) },
+        { name: "docs.create", run: () => googleBroker.createDocument("user-1", "personal", "Notes") },
+        { name: "docs.insert", run: () => googleBroker.insertDocumentText("user-1", "personal", "doc-1", "Hello") },
+      ] as const;
+
+      for (const op of writeOps) {
+        mocks.fetch.mockReset();
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: `account-write-net-${op.name}` }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockRejectedValueOnce(new TypeError("Failed to fetch"));
+
+        const err = await op.run().catch((e: unknown) => e);
+        expect(err, op.name).toBeInstanceOf(GoogleApiError);
+        expect((err as GoogleApiError).category, op.name).toBe("NETWORK_ERROR");
+        expect((err as GoogleApiError).mayHaveExecuted, op.name).toBe(true);
+        expect((err as GoogleApiError).retryable, op.name).toBe(false);
+        expect(mocks.fetch).toHaveBeenCalledTimes(2);
+      }
+    });
+
+    it("marks INVALID_RESPONSE on write operations as mayHaveExecuted: true when execution is ambiguous", async () => {
+      const writeOps = [
+        { name: "gmail.send", run: () => googleBroker.sendGmail("user-1", "personal", { to: "a@example.com", subject: "Hi", body: "Body" }) },
+        { name: "calendar.create", run: () => googleBroker.createCalendarEvent("user-1", "personal", { summary: "Sync" }) },
+        { name: "docs.create", run: () => googleBroker.createDocument("user-1", "personal", "Notes") },
+        { name: "docs.insert", run: () => googleBroker.insertDocumentText("user-1", "personal", "doc-1", "Hello") },
+      ] as const;
+
+      for (const op of writeOps) {
+        mocks.fetch.mockReset();
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: `account-write-invalid-${op.name}` }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockResolvedValueOnce(new Response("not-valid-json", { status: 200 }));
+
+        const err = await op.run().catch((e: unknown) => e);
+        expect(err, op.name).toBeInstanceOf(GoogleApiError);
+        expect((err as GoogleApiError).category, op.name).toBe("INVALID_RESPONSE");
+        expect((err as GoogleApiError).status, op.name).toBe(200);
+        expect((err as GoogleApiError).mayHaveExecuted, op.name).toBe(true);
+        expect((err as GoogleApiError).retryable, op.name).toBe(false);
+        expect(mocks.fetch).toHaveBeenCalledTimes(2);
+      }
+    });
+
+    it("parses HTTP-date Retry-After headers into retryAfterMs", async () => {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date("2026-11-29T12:00:00.000Z"));
+
+        // Future HTTP-date (+45 seconds)
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-retry-date-future" }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockResolvedValueOnce(new Response("rate limit", { status: 429, headers: { "Retry-After": "Sun, 29 Nov 2026 12:00:45 GMT" } }));
+        const futureErr = await googleBroker.searchGmail("user-1", "personal", "q").catch((e: unknown) => e);
+        expect(futureErr).toBeInstanceOf(GoogleApiError);
+        expect((futureErr as GoogleApiError).category).toBe("RATE_LIMITED");
+        expect((futureErr as GoogleApiError).retryAfterMs).toBe(45_000);
+
+        // Past HTTP-date clamps to 0
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-retry-date-past" }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockResolvedValueOnce(new Response("rate limit", { status: 429, headers: { "Retry-After": "Sun, 29 Nov 2026 11:59:00 GMT" } }));
+        const pastErr = await googleBroker.searchGmail("user-1", "personal", "q").catch((e: unknown) => e);
+        expect(pastErr).toBeInstanceOf(GoogleApiError);
+        expect((pastErr as GoogleApiError).retryAfterMs).toBe(0);
+
+        // Far-future HTTP-date (> 1 hour) caps at 3,600,000 ms
+        mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-retry-date-cap" }));
+        mocks.fetch
+          .mockResolvedValueOnce(tokenOk())
+          .mockResolvedValueOnce(new Response("rate limit", { status: 429, headers: { "Retry-After": "Sun, 29 Nov 2026 15:00:00 GMT" } }));
+        const capErr = await googleBroker.searchGmail("user-1", "personal", "q").catch((e: unknown) => e);
+        expect(capErr).toBeInstanceOf(GoogleApiError);
+        expect((capErr as GoogleApiError).retryAfterMs).toBe(3_600_000);
+      } finally {
+        vi.useRealTimers();
       }
     });
   });

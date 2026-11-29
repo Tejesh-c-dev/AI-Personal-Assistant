@@ -6,6 +6,7 @@ import { getDatabase } from "../db";
 import { googleWriteApprovals, type Conversation, type User } from "../db/schema";
 import {
   googleBroker,
+  GoogleApiError,
   GoogleAuthorizationError,
   GoogleInputValidationError,
   issueGoogleCapability,
@@ -197,9 +198,17 @@ export async function handleConfirmation(params: {
       await updateGoogleWriteApprovalStatus({ id: approvalId, userId: user.id, conversationId: conversation.id, status: "failed" });
       throw error;
     }
-    const status = executionStarted && !(error instanceof GoogleAuthorizationError) ? "uncertain" : "failed";
+    if (error instanceof GoogleAuthorizationError) {
+      await updateGoogleWriteApprovalStatus({ id: approvalId, userId: user.id, conversationId: conversation.id, status: "failed" });
+      throw error;
+    }
+    if (error instanceof GoogleApiError) {
+      const status = error.mayHaveExecuted ? "uncertain" : "failed";
+      await updateGoogleWriteApprovalStatus({ id: approvalId, userId: user.id, conversationId: conversation.id, status });
+      throw new Error("CONFIRMATION_EXECUTION_FAILED");
+    }
+    const status = executionStarted ? "uncertain" : "failed";
     await updateGoogleWriteApprovalStatus({ id: approvalId, userId: user.id, conversationId: conversation.id, status });
-    if (error instanceof GoogleAuthorizationError) throw error;
     throw new Error("CONFIRMATION_EXECUTION_FAILED");
   }
 }

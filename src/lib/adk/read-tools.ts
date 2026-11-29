@@ -4,8 +4,11 @@ import { FunctionTool } from "@google/adk";
 import { Type, type Schema } from "@google/genai";
 import {
   googleBroker,
+  GoogleApiError,
+  GoogleAuthorizationError,
   issueGoogleCapability,
   verifyGoogleCapability,
+  type GoogleApiErrorCategory,
   type GoogleReadOperation,
 } from "../google-api";
 
@@ -24,15 +27,87 @@ function sanitizeToolName(label: string, operation: string): string {
   return `${safeLabel}_${safeOp}`;
 }
 
+export interface ReadToolErrorResult {
+  error: string;
+  code: string;
+  account: string;
+  operation: GoogleReadOperation;
+  retryable: boolean;
+  category?: GoogleApiErrorCategory;
+  status?: number;
+  retryAfterMs?: number;
+}
+
+function formatGoogleApiReadError(label: string, error: GoogleApiError): string {
+  switch (error.category) {
+    case "NOT_FOUND":
+      return `The requested resource was not found in the '${label}' account.`;
+    case "UPSTREAM_AUTH":
+      return `Google rejected the access credential for the '${label}' account.`;
+    case "UPSTREAM_PERMISSION":
+      return `Google denied permission for this resource in the '${label}' account.`;
+    case "RATE_LIMITED":
+      return `Google API rate limit exceeded for the '${label}' account.`;
+    case "TIMEOUT":
+      return `The Google API request for the '${label}' account timed out.`;
+    case "NETWORK_ERROR":
+      return `A network error occurred while contacting Google for the '${label}' account.`;
+    case "INVALID_RESPONSE":
+      return `Google returned an invalid response for the '${label}' account.`;
+    case "UPSTREAM_ERROR":
+      return `Google service returned an error for the '${label}' account.`;
+  }
+}
+
+function formatReadToolError(
+  label: string,
+  operation: GoogleReadOperation,
+  error: GoogleAuthorizationError | GoogleApiError,
+): ReadToolErrorResult {
+  if (error instanceof GoogleAuthorizationError) {
+    const message =
+      error.code === "RECONNECT_REQUIRED"
+        ? `The '${label}' Google account is unavailable and must be reconnected.`
+        : error.code === "SCOPE_REQUIRED"
+        ? `The '${label}' Google account is missing the required permission for ${operation}.`
+        : error.message;
+    return {
+      error: message,
+      code: error.code,
+      account: label,
+      operation,
+      retryable: false,
+    };
+  }
+
+  return {
+    error: formatGoogleApiReadError(label, error),
+    code: error.code,
+    category: error.category,
+    account: label,
+    operation,
+    retryable: error.retryable,
+    ...(error.status !== undefined ? { status: error.status } : {}),
+    ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
+  };
+}
+
 async function executeWithReadCapability<T>(
   userId: string,
   label: string,
   operation: GoogleReadOperation,
   fn: (expectedAccountId: string) => Promise<T>,
-): Promise<T> {
-  const token = await issueGoogleCapability(userId, label, [operation]);
-  const verified = await verifyGoogleCapability(token, userId, label, operation);
-  return fn(verified.accountId);
+): Promise<T | ReadToolErrorResult> {
+  try {
+    const token = await issueGoogleCapability(userId, label, [operation]);
+    const verified = await verifyGoogleCapability(token, userId, label, operation);
+    return await fn(verified.accountId);
+  } catch (error) {
+    if (error instanceof GoogleAuthorizationError || error instanceof GoogleApiError) {
+      return formatReadToolError(label, operation, error);
+    }
+    throw error;
+  }
 }
 
 function sanitizeGmailMessage(msg: unknown): Record<string, unknown> {
@@ -84,7 +159,7 @@ export function buildReadTools(ctx: ReadToolContext): FunctionTool[] {
           },
           required: ["query"],
         } as Schema,
-        execute: async (rawInput: unknown) => {
+        execute: async (rawInput: unknown, toolContext?: { abortSignal?: AbortSignal }) => {
           const input = (rawInput && typeof rawInput === "object" ? rawInput : {}) as Record<string, unknown>;
           const query = String(input.query ?? "").trim();
           if (!query) {
@@ -92,9 +167,10 @@ export function buildReadTools(ctx: ReadToolContext): FunctionTool[] {
           }
           const num = Number(input.maxResults ?? 10);
           const maxResults = Math.min(Math.max(Number.isFinite(num) ? num : 10, 1), MAX_SEARCH_RESULTS);
+          const signal = toolContext?.abortSignal;
 
-          return executeWithReadCapability(userId, label, "gmail.search", async () => {
-            const raw = await googleBroker.searchGmail(userId, label, query, maxResults);
+          return executeWithReadCapability(userId, label, "gmail.search", async (expectedAccountId) => {
+            const raw = await googleBroker.searchGmail(userId, label, query, maxResults, expectedAccountId, ...(signal ? [signal] : []));
             if (raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).messages)) {
               const list = (raw as Record<string, unknown>).messages as Array<Record<string, unknown>>;
               return { messages: list.slice(0, maxResults) };
@@ -120,15 +196,16 @@ export function buildReadTools(ctx: ReadToolContext): FunctionTool[] {
           },
           required: ["messageId"],
         } as Schema,
-        execute: async (rawInput: unknown) => {
+        execute: async (rawInput: unknown, toolContext?: { abortSignal?: AbortSignal }) => {
           const input = (rawInput && typeof rawInput === "object" ? rawInput : {}) as Record<string, unknown>;
           const messageId = String(input.messageId ?? "").trim();
           if (!messageId) {
             return { error: "messageId cannot be empty." };
           }
+          const signal = toolContext?.abortSignal;
 
-          return executeWithReadCapability(userId, label, "gmail.get", async () => {
-            const raw = await googleBroker.getGmailMessage(userId, label, messageId);
+          return executeWithReadCapability(userId, label, "gmail.get", async (expectedAccountId) => {
+            const raw = await googleBroker.getGmailMessage(userId, label, messageId, expectedAccountId, ...(signal ? [signal] : []));
             return sanitizeGmailMessage(raw);
           });
         },
@@ -157,14 +234,15 @@ export function buildReadTools(ctx: ReadToolContext): FunctionTool[] {
             },
           },
         } as Schema,
-        execute: async (rawInput: unknown) => {
+        execute: async (rawInput: unknown, toolContext?: { abortSignal?: AbortSignal }) => {
           const input = (rawInput && typeof rawInput === "object" ? rawInput : {}) as Record<string, unknown>;
           const calendarId = String(input.calendarId ?? "primary");
           const timeMin = typeof input.timeMin === "string" && input.timeMin.trim() ? input.timeMin.trim() : undefined;
           const timeMax = typeof input.timeMax === "string" && input.timeMax.trim() ? input.timeMax.trim() : undefined;
+          const signal = toolContext?.abortSignal;
 
-          return executeWithReadCapability(userId, label, "calendar.list", async () => {
-            const raw = await googleBroker.listCalendarEvents(userId, label, calendarId, timeMin, timeMax);
+          return executeWithReadCapability(userId, label, "calendar.list", async (expectedAccountId) => {
+            const raw = await googleBroker.listCalendarEvents(userId, label, calendarId, timeMin, timeMax, expectedAccountId, ...(signal ? [signal] : []));
             if (raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).items)) {
               const items = (raw as Record<string, unknown>).items as Array<Record<string, unknown>>;
               return {
@@ -202,16 +280,17 @@ export function buildReadTools(ctx: ReadToolContext): FunctionTool[] {
           },
           required: ["eventId"],
         } as Schema,
-        execute: async (rawInput: unknown) => {
+        execute: async (rawInput: unknown, toolContext?: { abortSignal?: AbortSignal }) => {
           const input = (rawInput && typeof rawInput === "object" ? rawInput : {}) as Record<string, unknown>;
           const eventId = String(input.eventId ?? "").trim();
           if (!eventId) {
             return { error: "eventId cannot be empty." };
           }
           const calendarId = String(input.calendarId ?? "primary");
+          const signal = toolContext?.abortSignal;
 
-          return executeWithReadCapability(userId, label, "calendar.get", async () => {
-            const ev = (await googleBroker.getCalendarEvent(userId, label, eventId, calendarId)) as Record<string, unknown>;
+          return executeWithReadCapability(userId, label, "calendar.get", async (expectedAccountId) => {
+            const ev = (await googleBroker.getCalendarEvent(userId, label, eventId, calendarId, expectedAccountId, ...(signal ? [signal] : []))) as Record<string, unknown>;
             if (!ev || typeof ev !== "object") return {};
             return {
               id: ev.id,
@@ -241,14 +320,15 @@ export function buildReadTools(ctx: ReadToolContext): FunctionTool[] {
           },
           required: ["name", "matchMode"],
         } as Schema,
-        execute: async (rawInput: unknown) => {
+        execute: async (rawInput: unknown, toolContext?: { abortSignal?: AbortSignal }) => {
           const input = (rawInput && typeof rawInput === "object" ? rawInput : {}) as Record<string, unknown>;
           const name = typeof input.name === "string" ? input.name.trim() : "";
           const matchMode = input.matchMode === "partial" ? "partial" : input.matchMode === "exact" ? "exact" : null;
           const pageToken = typeof input.pageToken === "string" && input.pageToken.trim() ? input.pageToken.trim() : undefined;
           if (!name || !matchMode) return { error: "A name and matchMode ('exact' or 'partial') are required." };
+          const signal = toolContext?.abortSignal;
           return executeWithReadCapability(userId, label, "docs.search", async (expectedAccountId) => {
-            const raw = await googleBroker.searchDocuments(userId, label, name, matchMode, pageToken, expectedAccountId);
+            const raw = await googleBroker.searchDocuments(userId, label, name, matchMode, pageToken, expectedAccountId, ...(signal ? [signal] : []));
             const result = raw && typeof raw === "object" ? raw as { files?: unknown[]; nextPageToken?: unknown } : {};
             const files = Array.isArray(result.files) ? result.files.slice(0, 10).flatMap((file) => {
               if (!file || typeof file !== "object") return [];
@@ -277,15 +357,16 @@ export function buildReadTools(ctx: ReadToolContext): FunctionTool[] {
           },
           required: ["documentId"],
         } as Schema,
-        execute: async (rawInput: unknown) => {
+        execute: async (rawInput: unknown, toolContext?: { abortSignal?: AbortSignal }) => {
           const input = (rawInput && typeof rawInput === "object" ? rawInput : {}) as Record<string, unknown>;
           const documentId = String(input.documentId ?? "").trim();
           if (!documentId) {
             return { error: "documentId cannot be empty." };
           }
+          const signal = toolContext?.abortSignal;
 
-          return executeWithReadCapability(userId, label, "docs.get", async () => {
-            const doc = (await googleBroker.getDocument(userId, label, documentId)) as Record<string, unknown>;
+          return executeWithReadCapability(userId, label, "docs.get", async (expectedAccountId) => {
+            const doc = (await googleBroker.getDocument(userId, label, documentId, expectedAccountId, ...(signal ? [signal] : []))) as Record<string, unknown>;
             if (!doc || typeof doc !== "object") return {};
             return {
               documentId: doc.documentId,
@@ -316,16 +397,17 @@ export function buildReadTools(ctx: ReadToolContext): FunctionTool[] {
           },
           required: ["documentId"],
         } as Schema,
-        execute: async (rawInput: unknown) => {
+        execute: async (rawInput: unknown, toolContext?: { abortSignal?: AbortSignal }) => {
           const input = (rawInput && typeof rawInput === "object" ? rawInput : {}) as Record<string, unknown>;
           const documentId = String(input.documentId ?? "").trim();
           if (!documentId) {
             return { error: "documentId cannot be empty." };
           }
           const mimeType = String(input.mimeType ?? "text/plain");
+          const signal = toolContext?.abortSignal;
 
-          return executeWithReadCapability(userId, label, "docs.export", async () => {
-            const text = await googleBroker.exportDocument(userId, label, documentId, mimeType);
+          return executeWithReadCapability(userId, label, "docs.export", async (expectedAccountId) => {
+            const text = await googleBroker.exportDocument(userId, label, documentId, mimeType, expectedAccountId, ...(signal ? [signal] : []));
             const str = typeof text === "string" ? text : "";
             return {
               documentId,

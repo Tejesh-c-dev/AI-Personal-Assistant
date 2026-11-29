@@ -51,7 +51,7 @@ vi.mock("../../../lib/adk/confirmation-handler", () => ({
 import { POST } from "./route";
 import * as auth from "../../../lib/auth";
 import * as conversationRepository from "../../../lib/conversations";
-import { GoogleAuthorizationError } from "../../../lib/google-api";
+import { GoogleApiError, GoogleAuthorizationError, GoogleInputValidationError } from "../../../lib/google-api";
 
 const originalFetch = globalThis.fetch;
 
@@ -595,6 +595,115 @@ describe("POST /api/chat", () => {
       expect(body).not.toContain("RECONNECT_REQUIRED");
       expect(response.headers.get("X-Request-ID")).toBeTruthy();
     });
+
+    it("maps GoogleApiError TIMEOUT in non-streaming ADK execution to 504 and never reports reconnect-required", async () => {
+      vi.stubEnv("USE_ADK", "true");
+      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
+      adkMocks.createRunner.mockReturnValueOnce({
+        runner: {
+          runAsync: async function* () {
+            throw new GoogleApiError({
+              category: "TIMEOUT",
+              retryable: true,
+              mayHaveExecuted: false,
+              operation: "gmail.search",
+              message: "Upstream timeout with Bearer secret-token",
+            });
+          },
+        },
+        sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent: vi.fn() },
+        appName: "ai-personal-assistant",
+      });
+
+      const response = await POST(makeRequest({ message: "Hello", sessionId: "00000000-0000-4000-8000-000000000002", account: "personal" }));
+      expect(response.status).toBe(504);
+      const body = await response.json() as { error: string };
+      expect(body).toEqual({ error: "The Google API request timed out." });
+      expect(body.error.toLowerCase()).not.toContain("reconnect");
+      expect(body.error).not.toContain("secret-token");
+    });
+
+    it("maps non-timeout GoogleApiError in non-streaming ADK execution to sanitized 502", async () => {
+      vi.stubEnv("USE_ADK", "true");
+      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
+      adkMocks.createRunner.mockReturnValueOnce({
+        runner: {
+          runAsync: async function* () {
+            throw new GoogleApiError({
+              category: "RATE_LIMITED",
+              status: 429,
+              retryable: true,
+              retryAfterMs: 10_000,
+              mayHaveExecuted: false,
+              operation: "gmail.search",
+              message: "Raw upstream 429 quota details",
+            });
+          },
+        },
+        sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent: vi.fn() },
+        appName: "ai-personal-assistant",
+      });
+
+      const response = await POST(makeRequest({ message: "Hello", sessionId: "00000000-0000-4000-8000-000000000002", account: "personal" }));
+      expect(response.status).toBe(502);
+      const body = await response.json() as { error: string };
+      expect(body).toEqual({ error: "The Google service could not complete the request." });
+      expect(body.error).not.toContain("Raw upstream");
+      expect(body.error.toLowerCase()).not.toContain("reconnect");
+    });
+
+    it("preserves GoogleInputValidationError 400 mapping in non-streaming ADK execution", async () => {
+      vi.stubEnv("USE_ADK", "true");
+      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
+      adkMocks.createRunner.mockReturnValueOnce({
+        runner: {
+          runAsync: async function* () {
+            throw new GoogleInputValidationError("Recipient address is invalid.");
+          },
+        },
+        sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent: vi.fn() },
+        appName: "ai-personal-assistant",
+      });
+
+      const response = await POST(makeRequest({ message: "Hello", sessionId: "00000000-0000-4000-8000-000000000002", account: "personal" }));
+      expect(response.status).toBe(400);
+      await expect(response.json()).resolves.toEqual({ error: "Recipient address is invalid." });
+    });
+
+    it("maps GoogleApiError TIMEOUT in non-streaming confirmation to 504 without reconnect prompt", async () => {
+      vi.stubEnv("USE_ADK", "true");
+      adkMocks.handleConfirmation.mockRejectedValueOnce(
+        new GoogleApiError({
+          category: "TIMEOUT",
+          retryable: false,
+          mayHaveExecuted: true,
+          operation: "gmail.send",
+        }),
+      );
+
+      const confirmationId = "00000000-0000-4000-8000-000000000099";
+      const response = await POST(
+        makeRequest({ message: `CONFIRM ${confirmationId}`, sessionId: "00000000-0000-4000-8000-000000000002", account: "personal" }),
+      );
+      expect(response.status).toBe(504);
+      const body = await response.json() as { error: string };
+      expect(body).toEqual({ error: "The Google API request timed out." });
+      expect(body.error.toLowerCase()).not.toContain("reconnect");
+    });
+
+    it("preserves GoogleAuthorizationError 403 mapping in non-streaming confirmation", async () => {
+      vi.stubEnv("USE_ADK", "true");
+      adkMocks.handleConfirmation.mockRejectedValueOnce(new GoogleAuthorizationError("RECONNECT_REQUIRED"));
+
+      const confirmationId = "00000000-0000-4000-8000-000000000099";
+      const response = await POST(
+        makeRequest({ message: `CONFIRM ${confirmationId}`, sessionId: "00000000-0000-4000-8000-000000000002", account: "personal" }),
+      );
+      expect(response.status).toBe(403);
+      await expect(response.json()).resolves.toEqual({
+        error: "Google authorization is required. Please reconnect or grant the required access.",
+      });
+    });
   });
 
   describe("Real-time Streaming over SSE", () => {
@@ -872,6 +981,154 @@ describe("POST /api/chat", () => {
         text: "No Google account is connected. Connect a Google account before I can access Gmail, Calendar, or Docs.",
       });
       expect(events[2]).toMatchObject({ type: "final" });
+    });
+
+    it("streams sanitized GoogleApiError TIMEOUT event without reconnect prompt", async () => {
+      vi.stubEnv("USE_ADK", "true");
+      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
+      adkMocks.createRunner.mockReturnValueOnce({
+        runner: {
+          runAsync: async function* () {
+            throw new GoogleApiError({
+              category: "TIMEOUT",
+              retryable: true,
+              mayHaveExecuted: false,
+              operation: "gmail.search",
+              message: "Internal timeout stack secret-token",
+            });
+          },
+        },
+        sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent: vi.fn() },
+        appName: "ai-personal-assistant",
+      });
+
+      const response = await POST(
+        makeRequest(
+          { message: "Check email", sessionId: "00000000-0000-4000-8000-000000000002", account: "personal" },
+          { Accept: "text/event-stream" },
+        ),
+      );
+
+      const text = await response.text();
+      const events = parseSseEvents(text);
+      expect(events).toContainEqual({
+        type: "error",
+        error: "The Google API request timed out.",
+      });
+      expect(text.toLowerCase()).not.toContain("reconnect");
+      expect(text).not.toContain("secret-token");
+    });
+
+    it("streams sanitized GoogleApiError event for non-timeout upstream failures", async () => {
+      vi.stubEnv("USE_ADK", "true");
+      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
+      adkMocks.createRunner.mockReturnValueOnce({
+        runner: {
+          runAsync: async function* () {
+            throw new GoogleApiError({
+              category: "UPSTREAM_ERROR",
+              status: 500,
+              retryable: true,
+              mayHaveExecuted: false,
+              operation: "calendar.list",
+              message: "Raw Google 500 trace private-secret",
+            });
+          },
+        },
+        sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent: vi.fn() },
+        appName: "ai-personal-assistant",
+      });
+
+      const response = await POST(
+        makeRequest(
+          { message: "Check calendar", sessionId: "00000000-0000-4000-8000-000000000002", account: "personal" },
+          { Accept: "text/event-stream" },
+        ),
+      );
+
+      const text = await response.text();
+      const events = parseSseEvents(text);
+      expect(events).toContainEqual({
+        type: "error",
+        error: "The Google service could not complete the request.",
+      });
+      expect(text).not.toContain("private-secret");
+      expect(text.toLowerCase()).not.toContain("reconnect");
+    });
+
+    it("streams GoogleApiError TIMEOUT event during confirmation without reconnect prompt", async () => {
+      vi.stubEnv("USE_ADK", "true");
+      adkMocks.handleConfirmation.mockRejectedValueOnce(
+        new GoogleApiError({
+          category: "TIMEOUT",
+          retryable: false,
+          mayHaveExecuted: true,
+          operation: "gmail.send",
+        }),
+      );
+
+      const confirmationId = "00000000-0000-4000-8000-000000000099";
+      const response = await POST(
+        makeRequest(
+          { message: `CONFIRM ${confirmationId}`, sessionId: "00000000-0000-4000-8000-000000000002", account: "personal" },
+          { Accept: "text/event-stream" },
+        ),
+      );
+
+      const text = await response.text();
+      const events = parseSseEvents(text);
+      expect(events).toContainEqual({
+        type: "error",
+        error: "The Google API request timed out.",
+      });
+      expect(text.toLowerCase()).not.toContain("reconnect");
+    });
+
+    it("preserves streaming GoogleAuthorizationError and GoogleInputValidationError error events", async () => {
+      vi.stubEnv("USE_ADK", "true");
+      vi.mocked(auth.listGoogleAccounts).mockResolvedValue([{ label: "personal", status: "active" }] as never);
+
+      adkMocks.createRunner.mockReturnValueOnce({
+        runner: {
+          runAsync: async function* () {
+            throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
+          },
+        },
+        sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent: vi.fn() },
+        appName: "ai-personal-assistant",
+      });
+
+      const authRes = await POST(
+        makeRequest(
+          { message: "Check email", sessionId: "00000000-0000-4000-8000-000000000002", account: "personal" },
+          { Accept: "text/event-stream" },
+        ),
+      );
+      expect(parseSseEvents(await authRes.text())).toContainEqual({
+        type: "error",
+        error: "Google authorization is required. Please reconnect or grant the required access.",
+      });
+
+      adkMocks.createRunner.mockReturnValueOnce({
+        runner: {
+          runAsync: async function* () {
+            throw new GoogleInputValidationError("Recipient address is invalid.");
+          },
+        },
+        sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent: vi.fn() },
+        appName: "ai-personal-assistant",
+      });
+
+      const validationRes = await POST(
+        makeRequest(
+          { message: "Send email", sessionId: "00000000-0000-4000-8000-000000000002", account: "personal" },
+          { Accept: "text/event-stream" },
+        ),
+      );
+      expect(parseSseEvents(await validationRes.text())).toContainEqual({
+        type: "error",
+        error: "Recipient address is invalid.",
+      });
     });
   });
 });

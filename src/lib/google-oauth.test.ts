@@ -23,7 +23,8 @@ vi.mock("jose", () => ({
   jwtVerify: vi.fn().mockResolvedValue({ payload: { nonce: "nonce", sub: "google-subject", email: "person@example.com", email_verified: true } }),
 }));
 
-import { beginGoogleAuthorization, completeGoogleAuthorization } from "./google-oauth";
+import { beginGoogleAuthorization, completeGoogleAuthorization, GOOGLE_OAUTH_TIMEOUTS, revokeGoogleToken } from "./google-oauth";
+import { GoogleApiError } from "./google-api";
 import * as auth from "./auth";
 import * as jose from "jose";
 import { decryptGoogleRefreshToken } from "./google-token-crypto";
@@ -125,5 +126,45 @@ describe("Google OAuth", () => {
 
     await expect(completeGoogleAuthorization({} as never, "state", "code")).rejects.toThrow("GOOGLE_IDENTITY_ALREADY_LINKED");
     expect(auth.saveGoogleAccount).toHaveBeenCalledWith(expect.objectContaining({ userId: "initiator", label: "personal" }));
+  });
+
+  it("enforces bounded timeout on completeGoogleAuthorization token exchange", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(auth.getGoogleConfig).mockReturnValue({ clientId: "client-id", clientSecret: "client-secret", redirectUri: "http://localhost/callback" });
+      vi.mocked(auth.consumeOAuthTransaction).mockResolvedValueOnce({
+        operation: "login", codeVerifier: "verifier", nonce: "nonce",
+      } as never);
+      vi.spyOn(globalThis, "fetch").mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+      }));
+
+      const promise = completeGoogleAuthorization({} as never, "state", "code").catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(GOOGLE_OAUTH_TIMEOUTS.tokenExchangeMs + 1);
+      const err = await promise;
+      expect(err).toBeInstanceOf(GoogleApiError);
+      expect((err as GoogleApiError).category).toBe("TIMEOUT");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("enforces short bounded timeout on revokeGoogleToken", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(auth.getGoogleConfig).mockReturnValue({ clientId: "client-id", clientSecret: "client-secret", redirectUri: "http://localhost/callback" });
+      vi.spyOn(globalThis, "fetch").mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+      }));
+
+      const promise = revokeGoogleToken("refresh-token").catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(GOOGLE_OAUTH_TIMEOUTS.revokeMs + 1);
+      const err = await promise;
+      expect(err).toBeInstanceOf(GoogleApiError);
+      expect((err as GoogleApiError).category).toBe("TIMEOUT");
+      expect(GOOGLE_OAUTH_TIMEOUTS.revokeMs).toBeLessThanOrEqual(5_000);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

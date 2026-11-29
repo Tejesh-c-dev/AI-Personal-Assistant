@@ -18,6 +18,7 @@ import {
   validateAccountLabel,
 } from "../../../lib/auth";
 import {
+  GoogleApiError,
   GoogleAuthorizationError,
   GoogleInputValidationError,
   issueGoogleCapability,
@@ -266,6 +267,10 @@ async function handlePost(request: Request, requestId: string) {
                   "Google authorization is required. Please reconnect or grant the required access.";
               } else if (error instanceof GoogleAuthorizationError) {
                 errMsg = "The Google operation could not be completed.";
+              } else if (error instanceof GoogleApiError) {
+                errMsg = error.category === "TIMEOUT"
+                  ? "The Google API request timed out."
+                  : "The Google service could not complete the request.";
               } else if (
                 error instanceof Error &&
                 (error.message.startsWith("This approval") ||
@@ -336,6 +341,14 @@ async function handlePost(request: Request, requestId: string) {
             502,
           );
         }
+        if (error instanceof GoogleApiError) {
+          return errorResponse(
+            error.category === "TIMEOUT"
+              ? "The Google API request timed out."
+              : "The Google service could not complete the request.",
+            error.category === "TIMEOUT" ? 504 : 502,
+          );
+        }
         if (
           error instanceof Error &&
           (error.message.startsWith("This approval") ||
@@ -379,6 +392,15 @@ async function handlePost(request: Request, requestId: string) {
         return errorResponse(
           "Google authorization is required. Please reconnect or grant the required access.",
           403,
+        );
+      }
+      if (error instanceof GoogleApiError) {
+        logRequestFailure(requestId, error.category === "TIMEOUT" ? "google_timeout" : "google_api");
+        return errorResponse(
+          error.category === "TIMEOUT"
+            ? "The Google API request timed out."
+            : "The Google service could not complete the request.",
+          error.category === "TIMEOUT" ? 504 : 502,
         );
       }
       logRequestFailure(requestId, "database");
@@ -599,6 +621,15 @@ async function handlePost(request: Request, requestId: string) {
                 error:
                   "Google authorization is required. Please reconnect or grant the required access.",
               });
+            } else if (error instanceof GoogleApiError) {
+              logRequestFailure(requestId, error.category === "TIMEOUT" ? "google_timeout" : "google_api");
+              send({
+                type: "error",
+                error:
+                  error.category === "TIMEOUT"
+                    ? "The Google API request timed out."
+                    : "The Google service could not complete the request.",
+              });
             } else if (
               error instanceof OpenRouterError &&
               error.code === "TIMEOUT"
@@ -689,6 +720,15 @@ async function handlePost(request: Request, requestId: string) {
         return errorResponse(
           "Google authorization is required. Please reconnect or grant the required access.",
           403,
+        );
+      }
+      if (error instanceof GoogleApiError) {
+        logRequestFailure(requestId, error.category === "TIMEOUT" ? "google_timeout" : "google_api");
+        return errorResponse(
+          error.category === "TIMEOUT"
+            ? "The Google API request timed out."
+            : "The Google service could not complete the request.",
+          error.category === "TIMEOUT" ? 504 : 502,
         );
       }
       if (error instanceof OpenRouterError && error.code === "TIMEOUT") {

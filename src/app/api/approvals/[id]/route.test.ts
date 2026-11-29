@@ -89,6 +89,17 @@ describe("approval action API", () => {
     expect(await response.json()).toMatchObject({ status: "uncertain" });
   });
 
+  it("returns failed status with a rejection message when upstream definitively rejected the write", async () => {
+    mocks.handleConfirmation.mockRejectedValue(new Error("CONFIRMATION_EXECUTION_FAILED"));
+    mocks.listGoogleWriteApprovals.mockResolvedValue([{ approvalId, status: "failed" }]);
+    const response = await post("confirm");
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({
+      status: "failed",
+      error: "The Google operation was rejected and did not execute.",
+    });
+  });
+
   it("returns only safe status data from the owner-scoped read endpoint", async () => {
     mocks.listGoogleWriteApprovals.mockResolvedValue([{ approvalId, status: "pending", operation: "gmail.send", details: { to: "a@example.com" } }]);
     const response = await GET(new Request(`http://localhost/api/approvals/${approvalId}?conversationId=${conversationId}`), { params: Promise.resolve({ id: approvalId }) });

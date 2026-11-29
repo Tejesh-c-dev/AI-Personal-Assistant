@@ -20,6 +20,166 @@ export class GoogleAuthorizationError extends Error {
 }
 
 /**
+ * Structured error categories for upstream Google API and OAuth token endpoint failures.
+ * Distinct from GoogleAuthorizationError (account/scope/capability issues) and
+ * GoogleInputValidationError (caller input validation).
+ */
+export type GoogleApiErrorCategory =
+  | "UPSTREAM_AUTH"
+  | "UPSTREAM_PERMISSION"
+  | "NOT_FOUND"
+  | "RATE_LIMITED"
+  | "UPSTREAM_ERROR"
+  | "TIMEOUT"
+  | "NETWORK_ERROR"
+  | "INVALID_RESPONSE";
+
+export interface GoogleApiErrorOptions {
+  category: GoogleApiErrorCategory;
+  status?: number;
+  retryable: boolean;
+  retryAfterMs?: number;
+  mayHaveExecuted: boolean;
+  operation?: GoogleOperation | "oauth.token";
+  message?: string;
+}
+
+function defaultGoogleApiErrorMessage(category: GoogleApiErrorCategory, status?: number): string {
+  switch (category) {
+    case "UPSTREAM_AUTH":
+      return "Google rejected the access credential (HTTP 401).";
+    case "UPSTREAM_PERMISSION":
+      return "Google denied permission for this operation (HTTP 403).";
+    case "NOT_FOUND":
+      return "The requested Google resource was not found (HTTP 404).";
+    case "RATE_LIMITED":
+      return "Google API rate limit exceeded (HTTP 429).";
+    case "TIMEOUT":
+      return "The Google API request timed out.";
+    case "NETWORK_ERROR":
+      return "A network error occurred while contacting Google.";
+    case "INVALID_RESPONSE":
+      return "Google returned an invalid response.";
+    case "UPSTREAM_ERROR":
+      return status ? `Google service returned an error (HTTP ${status}).` : "Google service returned an error.";
+  }
+}
+
+export class GoogleApiError extends Error {
+  public readonly code = "GOOGLE_API_ERROR" as const;
+  public readonly category: GoogleApiErrorCategory;
+  public readonly status?: number;
+  public readonly retryable: boolean;
+  public readonly retryAfterMs?: number;
+  public readonly mayHaveExecuted: boolean;
+  public readonly operation?: GoogleOperation | "oauth.token";
+
+  constructor(options: GoogleApiErrorOptions) {
+    super(options.message ?? defaultGoogleApiErrorMessage(options.category, options.status));
+    this.name = "GoogleApiError";
+    this.category = options.category;
+    this.status = options.status;
+    this.retryable = options.retryable;
+    this.retryAfterMs = options.retryAfterMs;
+    this.mayHaveExecuted = options.mayHaveExecuted;
+    this.operation = options.operation;
+  }
+}
+
+export const GOOGLE_API_TIMEOUTS = {
+  tokenMs: 10_000,
+  readMs: 15_000,
+  writeMs: 25_000,
+} as const;
+
+interface TimeoutSignalHandle {
+  signal: AbortSignal;
+  didTimeout: () => boolean;
+  cleanup: () => void;
+}
+
+function createTimeoutSignal(timeoutMs: number, callerSignal?: AbortSignal): TimeoutSignalHandle {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onTimeout = () => {
+    timedOut = true;
+    controller.abort(new DOMException("The request timed out.", "TimeoutError"));
+  };
+
+  const onCallerAbort = () => {
+    controller.abort(callerSignal?.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+  };
+
+  if (callerSignal?.aborted) {
+    onCallerAbort();
+  } else {
+    callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+  }
+
+  const timer = setTimeout(onTimeout, timeoutMs);
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener("abort", onCallerAbort);
+    },
+  };
+}
+
+function parseRetryAfterMs(headerValue: string | null | undefined): number | undefined {
+  if (!headerValue) return undefined;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number.parseInt(trimmed, 10);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(seconds * 1000, 3_600_000);
+    }
+    return undefined;
+  }
+  const timestamp = Date.parse(trimmed);
+  if (Number.isFinite(timestamp)) {
+    return Math.min(Math.max(0, timestamp - Date.now()), 3_600_000);
+  }
+  return undefined;
+}
+
+function classifyGoogleHttpError(
+  status: number,
+  retryAfterHeader: string | null | undefined,
+  isWrite: boolean,
+  operation: GoogleOperation | "oauth.token",
+): GoogleApiError {
+  const retryAfterMs = parseRetryAfterMs(retryAfterHeader);
+  if (status === 401) {
+    return new GoogleApiError({ category: "UPSTREAM_AUTH", status, retryable: false, mayHaveExecuted: false, operation });
+  }
+  if (status === 403) {
+    return new GoogleApiError({ category: "UPSTREAM_PERMISSION", status, retryable: false, mayHaveExecuted: false, operation });
+  }
+  if (status === 404) {
+    return new GoogleApiError({ category: "NOT_FOUND", status, retryable: false, mayHaveExecuted: false, operation });
+  }
+  if (status === 429) {
+    return new GoogleApiError({ category: "RATE_LIMITED", status, retryable: !isWrite, retryAfterMs, mayHaveExecuted: false, operation });
+  }
+  if (status >= 500) {
+    return new GoogleApiError({ category: "UPSTREAM_ERROR", status, retryable: !isWrite, retryAfterMs, mayHaveExecuted: isWrite, operation });
+  }
+  // Other 4xx responses (e.g. 400, 409, 412) are definitive upstream rejections.
+  return new GoogleApiError({ category: "UPSTREAM_ERROR", status, retryable: false, mayHaveExecuted: false, operation });
+}
+
+function toAbortError(callerSignal: AbortSignal | undefined, fallback: unknown): unknown {
+  if (callerSignal?.reason !== undefined) return callerSignal.reason;
+  if (fallback instanceof Error) return fallback;
+  return new DOMException("The operation was aborted.", "AbortError");
+}
+
+/**
  * Thrown when user-supplied input fields (recipient addresses, header values) are
  * syntactically invalid. This is distinct from GoogleAuthorizationError and must
  * never trigger reconnect flows. Maps to HTTP 400 at API boundaries.
@@ -53,7 +213,10 @@ function googleAccountVersion(account: { updatedAt?: Date }): number {
   return account.updatedAt instanceof Date ? account.updatedAt.getTime() : 0;
 }
 
-async function accessToken(userId: string, label: GoogleAccountLabel, expectedAccountId?: string): Promise<string> {
+async function accessToken(userId: string, label: GoogleAccountLabel, expectedAccountId?: string, callerSignal?: AbortSignal): Promise<string> {
+  if (callerSignal?.aborted) {
+    throw toAbortError(callerSignal, undefined);
+  }
   const account = await findGoogleAccount(userId, label);
   if (!account || account.status !== "active" || (expectedAccountId && account.id !== expectedAccountId)) throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
   const accountVersion = googleAccountVersion(account);
@@ -61,33 +224,107 @@ async function accessToken(userId: string, label: GoogleAccountLabel, expectedAc
   if (cached && cached.accountVersion === accountVersion && cached.expiresAt > Date.now() + 60_000) return cached.token;
   const refreshToken = decryptGoogleRefreshToken(account.refreshTokenCiphertext);
   const { clientId, clientSecret } = getGoogleConfig();
-  let response: Response;
-  try { response = await fetch(GOOGLE_TOKEN_ENDPOINT, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: clientId, client_secret: clientSecret, refresh_token: refreshToken, grant_type: "refresh_token" }) }); }
-  catch { throw new GoogleAuthorizationError("GOOGLE_API_FAILED"); }
-  let payload: unknown;
-  try { payload = await response.json(); } catch { payload = null; }
-  const record = typeof payload === "object" && payload !== null ? payload as Record<string, unknown> : {};
-  if (!response.ok || typeof record.access_token !== "string") {
-    if (record.error === "invalid_grant") { tokenCache.delete(account.id); await markGoogleAccountRevoked(userId, label, account.id); throw new GoogleAuthorizationError("RECONNECT_REQUIRED"); }
-    throw new GoogleAuthorizationError("GOOGLE_API_FAILED");
+  const timeoutHandle = createTimeoutSignal(GOOGLE_API_TIMEOUTS.tokenMs, callerSignal);
+  try {
+    let response: Response;
+    try {
+      response = await fetch(GOOGLE_TOKEN_ENDPOINT, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ client_id: clientId, client_secret: clientSecret, refresh_token: refreshToken, grant_type: "refresh_token" }),
+        signal: timeoutHandle.signal,
+      });
+    } catch (error) {
+      if (timeoutHandle.didTimeout()) {
+        throw new GoogleApiError({ category: "TIMEOUT", retryable: true, mayHaveExecuted: false, operation: "oauth.token" });
+      }
+      if (callerSignal?.aborted) {
+        throw toAbortError(callerSignal, error);
+      }
+      throw new GoogleApiError({ category: "NETWORK_ERROR", retryable: true, mayHaveExecuted: false, operation: "oauth.token" });
+    }
+    let payload: unknown = null;
+    let jsonParseFailed = false;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      if (timeoutHandle.didTimeout()) {
+        throw new GoogleApiError({ category: "TIMEOUT", retryable: true, mayHaveExecuted: false, operation: "oauth.token" });
+      }
+      if (callerSignal?.aborted) {
+        throw toAbortError(callerSignal, error);
+      }
+      jsonParseFailed = true;
+    }
+    const record = typeof payload === "object" && payload !== null ? payload as Record<string, unknown> : {};
+    if (!response.ok) {
+      if (record.error === "invalid_grant") {
+        tokenCache.delete(account.id);
+        await markGoogleAccountRevoked(userId, label, account.id);
+        throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
+      }
+      throw classifyGoogleHttpError(response.status, response.headers?.get?.("retry-after"), false, "oauth.token");
+    }
+    if (jsonParseFailed || typeof record.access_token !== "string") {
+      throw new GoogleApiError({ category: "INVALID_RESPONSE", status: response.status, retryable: false, mayHaveExecuted: false, operation: "oauth.token" });
+    }
+    tokenCache.set(account.id, { token: record.access_token, expiresAt: Date.now() + (typeof record.expires_in === "number" ? record.expires_in : 3600) * 1000, accountVersion });
+    return record.access_token;
+  } finally {
+    timeoutHandle.cleanup();
   }
-  tokenCache.set(account.id, { token: record.access_token, expiresAt: Date.now() + (typeof record.expires_in === "number" ? record.expires_in : 3600) * 1000, accountVersion });
-  return record.access_token;
 }
 
-async function apiRequest<T>(userId: string, label: GoogleAccountLabel, operation: GoogleOperation, url: string, method = "GET", body?: unknown, expectedAccountId?: string): Promise<T> {
+async function apiRequest<T>(userId: string, label: GoogleAccountLabel, operation: GoogleOperation, url: string, method = "GET", body?: unknown, expectedAccountId?: string, callerSignal?: AbortSignal): Promise<T> {
+  if (callerSignal?.aborted) {
+    throw toAbortError(callerSignal, undefined);
+  }
   const account = await findGoogleAccount(userId, label);
   if (!account || account.status !== "active" || (expectedAccountId && account.id !== expectedAccountId)) throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
   if (!account.grantedScopes.includes(scopes[operation])) throw new GoogleAuthorizationError("SCOPE_REQUIRED");
-  const token = await accessToken(userId, label, expectedAccountId);
+  const token = await accessToken(userId, label, expectedAccountId, callerSignal);
   const currentAccount = await findGoogleAccount(userId, label);
   if (!currentAccount || currentAccount.status !== "active" || currentAccount.id !== account.id || (expectedAccountId && currentAccount.id !== expectedAccountId)) throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
-  let response: Response;
-  try { response = await fetch(url, { method, headers: { Authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }); }
-  catch { throw new GoogleAuthorizationError("GOOGLE_API_FAILED"); }
-  if (!response.ok) throw new GoogleAuthorizationError("GOOGLE_API_FAILED");
-  if (operation === "docs.export") return await response.text() as T;
-  try { return await response.json() as T; } catch { throw new GoogleAuthorizationError("GOOGLE_API_FAILED"); }
+
+  const isWrite = writes.has(operation);
+  const timeoutMs = isWrite ? GOOGLE_API_TIMEOUTS.writeMs : GOOGLE_API_TIMEOUTS.readMs;
+  const timeoutHandle = createTimeoutSignal(timeoutMs, callerSignal);
+  try {
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method,
+        headers: { Authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        signal: timeoutHandle.signal,
+      });
+    } catch (error) {
+      if (timeoutHandle.didTimeout()) {
+        throw new GoogleApiError({ category: "TIMEOUT", retryable: !isWrite, mayHaveExecuted: isWrite, operation });
+      }
+      if (callerSignal?.aborted) {
+        throw toAbortError(callerSignal, error);
+      }
+      throw new GoogleApiError({ category: "NETWORK_ERROR", retryable: !isWrite, mayHaveExecuted: isWrite, operation });
+    }
+    if (!response.ok) {
+      throw classifyGoogleHttpError(response.status, response.headers?.get?.("retry-after"), isWrite, operation);
+    }
+    try {
+      if (operation === "docs.export") return await response.text() as T;
+      return await response.json() as T;
+    } catch (error) {
+      if (timeoutHandle.didTimeout()) {
+        throw new GoogleApiError({ category: "TIMEOUT", retryable: !isWrite, mayHaveExecuted: isWrite, operation });
+      }
+      if (callerSignal?.aborted) {
+        throw toAbortError(callerSignal, error);
+      }
+      throw new GoogleApiError({ category: "INVALID_RESPONSE", status: response.status, retryable: false, mayHaveExecuted: isWrite, operation });
+    }
+  } finally {
+    timeoutHandle.cleanup();
+  }
 }
 function googleUrl(path: string, params?: Record<string, string>): string { const url = new URL(`https://www.googleapis.com/${path}`); for (const [key, value] of Object.entries(params ?? {})) url.searchParams.set(key, value); return url.toString(); }
 function docsUrl(path: string, params?: Record<string, string>): string { const url = new URL(`https://docs.googleapis.com/${path}`); for (const [key, value] of Object.entries(params ?? {})) url.searchParams.set(key, value); return url.toString(); }
@@ -297,30 +534,30 @@ function validateGmailSendInput(input: { to: unknown; subject: unknown; body: un
 }
 
 export const googleBroker = {
-  searchDocuments(userId: string, label: GoogleAccountLabel, name: string, matchMode: "exact" | "partial" = "exact", pageToken?: string, expectedAccountId?: string) {
+  searchDocuments(userId: string, label: GoogleAccountLabel, name: string, matchMode: "exact" | "partial" = "exact", pageToken?: string, expectedAccountId?: string, signal?: AbortSignal) {
     const escaped = name.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
     const nameQuery = matchMode === "exact" ? `name = '${escaped}'` : `name contains '${escaped}'`;
     return apiRequest<{ files?: unknown[]; nextPageToken?: unknown }>(userId, label, "docs.search", googleUrl("drive/v3/files", {
       q: `mimeType = 'application/vnd.google-apps.document' and trashed = false and ${nameQuery}`,
       pageSize: "10", fields: "nextPageToken,files(id,name,mimeType,modifiedTime,webViewLink)", ...(pageToken ? { pageToken } : {}),
-    }), "GET", undefined, expectedAccountId);
+    }), "GET", undefined, expectedAccountId, signal);
   },
-  searchGmail(userId: string, label: GoogleAccountLabel, query: string, maxResults = 20, expectedAccountId?: string) { return apiRequest(userId, label, "gmail.search", googleUrl("gmail/v1/users/me/messages", { q: query, maxResults: String(Math.min(Math.max(maxResults, 1), 100)) }), "GET", undefined, expectedAccountId); },
-  getGmailMessage(userId: string, label: GoogleAccountLabel, messageId: string, expectedAccountId?: string) { return apiRequest(userId, label, "gmail.get", googleUrl(`gmail/v1/users/me/messages/${encodeURIComponent(messageId)}`, { format: "full" }), "GET", undefined, expectedAccountId); },
-  async sendGmail(userId: string, label: GoogleAccountLabel, input: { to: string; subject: string; body: string }, expectedAccountId?: string) {
+  searchGmail(userId: string, label: GoogleAccountLabel, query: string, maxResults = 20, expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "gmail.search", googleUrl("gmail/v1/users/me/messages", { q: query, maxResults: String(Math.min(Math.max(maxResults, 1), 100)) }), "GET", undefined, expectedAccountId, signal); },
+  getGmailMessage(userId: string, label: GoogleAccountLabel, messageId: string, expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "gmail.get", googleUrl(`gmail/v1/users/me/messages/${encodeURIComponent(messageId)}`, { format: "full" }), "GET", undefined, expectedAccountId, signal); },
+  async sendGmail(userId: string, label: GoogleAccountLabel, input: { to: string; subject: string; body: string }, expectedAccountId?: string, signal?: AbortSignal) {
     validateGmailSendInput(input);
     const toHeader = formatMimeToHeader(input.to.trim());
     const encodedSubject = encodeMimeSubject(input.subject);
     const raw = Buffer.from(`To: ${toHeader}\r\nSubject: ${encodedSubject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n${input.body}`).toString("base64url");
-    return apiRequest(userId, label, "gmail.send", googleUrl("gmail/v1/users/me/messages/send"), "POST", { raw }, expectedAccountId);
+    return apiRequest(userId, label, "gmail.send", googleUrl("gmail/v1/users/me/messages/send"), "POST", { raw }, expectedAccountId, signal);
   },
-  listCalendarEvents(userId: string, label: GoogleAccountLabel, calendarId = "primary", timeMin?: string, timeMax?: string, expectedAccountId?: string) { return apiRequest(userId, label, "calendar.list", googleUrl(`calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`, { ...(timeMin ? { timeMin } : {}), ...(timeMax ? { timeMax } : {}), singleEvents: "true", orderBy: "startTime" }), "GET", undefined, expectedAccountId); },
-  getCalendarEvent(userId: string, label: GoogleAccountLabel, eventId: string, calendarId = "primary", expectedAccountId?: string) { return apiRequest(userId, label, "calendar.get", googleUrl(`calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`), "GET", undefined, expectedAccountId); },
-  createCalendarEvent(userId: string, label: GoogleAccountLabel, event: Record<string, unknown>, calendarId = "primary", expectedAccountId?: string) { return apiRequest(userId, label, "calendar.create", googleUrl(`calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`), "POST", event, expectedAccountId); },
-  getDocument(userId: string, label: GoogleAccountLabel, documentId: string, expectedAccountId?: string) { return apiRequest(userId, label, "docs.get", docsUrl(`v1/documents/${encodeURIComponent(documentId)}`), "GET", undefined, expectedAccountId); },
-  createDocument(userId: string, label: GoogleAccountLabel, title: string, expectedAccountId?: string) { return apiRequest(userId, label, "docs.create", docsUrl("v1/documents"), "POST", { title }, expectedAccountId); },
-  insertDocumentText(userId: string, label: GoogleAccountLabel, documentId: string, text: string, expectedAccountId?: string) { return apiRequest(userId, label, "docs.insert", docsUrl(`v1/documents/${encodeURIComponent(documentId)}:batchUpdate`), "POST", { requests: [{ insertText: { location: { index: 1 }, text } }] }, expectedAccountId); },
-  exportDocument(userId: string, label: GoogleAccountLabel, documentId: string, mimeType = "text/plain", expectedAccountId?: string) { return apiRequest(userId, label, "docs.export", googleUrl(`drive/v3/files/${encodeURIComponent(documentId)}/export`, { mimeType }), "GET", undefined, expectedAccountId); },
+  listCalendarEvents(userId: string, label: GoogleAccountLabel, calendarId = "primary", timeMin?: string, timeMax?: string, expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "calendar.list", googleUrl(`calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`, { ...(timeMin ? { timeMin } : {}), ...(timeMax ? { timeMax } : {}), singleEvents: "true", orderBy: "startTime" }), "GET", undefined, expectedAccountId, signal); },
+  getCalendarEvent(userId: string, label: GoogleAccountLabel, eventId: string, calendarId = "primary", expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "calendar.get", googleUrl(`calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`), "GET", undefined, expectedAccountId, signal); },
+  createCalendarEvent(userId: string, label: GoogleAccountLabel, event: Record<string, unknown>, calendarId = "primary", expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "calendar.create", googleUrl(`calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`), "POST", event, expectedAccountId, signal); },
+  getDocument(userId: string, label: GoogleAccountLabel, documentId: string, expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "docs.get", docsUrl(`v1/documents/${encodeURIComponent(documentId)}`), "GET", undefined, expectedAccountId, signal); },
+  createDocument(userId: string, label: GoogleAccountLabel, title: string, expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "docs.create", docsUrl("v1/documents"), "POST", { title }, expectedAccountId, signal); },
+  insertDocumentText(userId: string, label: GoogleAccountLabel, documentId: string, text: string, expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "docs.insert", docsUrl(`v1/documents/${encodeURIComponent(documentId)}:batchUpdate`), "POST", { requests: [{ insertText: { location: { index: 1 }, text } }] }, expectedAccountId, signal); },
+  exportDocument(userId: string, label: GoogleAccountLabel, documentId: string, mimeType = "text/plain", expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "docs.export", googleUrl(`drive/v3/files/${encodeURIComponent(documentId)}/export`, { mimeType }), "GET", undefined, expectedAccountId, signal); },
 };
 export const googleReadBroker = googleBroker;
 

@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { googleBroker, GoogleAuthorizationError, GoogleInputValidationError, GOOGLE_OPERATIONS, verifyAnyGoogleCapability, verifyGoogleProposalCapability, type GoogleOperation } from "../../../../lib/google-api";
+import { googleBroker, GoogleApiError, GoogleAuthorizationError, GoogleInputValidationError, GOOGLE_OPERATIONS, verifyAnyGoogleCapability, verifyGoogleProposalCapability, type GoogleOperation } from "../../../../lib/google-api";
 import { createGoogleWriteApproval } from "../../../../lib/google-write-approvals";
 
 export async function POST(request: Request) {
@@ -46,6 +46,10 @@ export async function POST(request: Request) {
     if (error instanceof GoogleAuthorizationError) {
       const status = error.code === "RECONNECT_REQUIRED" || error.code === "SCOPE_REQUIRED" ? 403 : error.code === "CONFIRMATION_REQUIRED" ? 409 : 401;
       return NextResponse.json({ error: error.message, code: error.code }, { status });
+    }
+    if (error instanceof GoogleApiError) {
+      const status = error.category === "TIMEOUT" ? 504 : error.category === "NOT_FOUND" ? 404 : error.status === 429 ? 429 : 502;
+      return NextResponse.json({ error: error.message, code: error.category }, { status });
     }
     return NextResponse.json({ error: "The Google service could not complete the request.", code: "GOOGLE_API_FAILED" }, { status: 502 });
   }

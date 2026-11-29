@@ -16,6 +16,43 @@ import {
   saveGoogleAccount,
 } from "./auth";
 import { encryptGoogleRefreshToken } from "./google-token-crypto";
+import { GoogleApiError } from "./google-api";
+
+export const GOOGLE_OAUTH_TIMEOUTS = {
+  tokenExchangeMs: 10_000,
+  revokeMs: 5_000,
+} as const;
+
+function createOAuthTimeoutSignal(timeoutMs: number, callerSignal?: AbortSignal) {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onTimeout = () => {
+    timedOut = true;
+    controller.abort(new DOMException("The request timed out.", "TimeoutError"));
+  };
+
+  const onCallerAbort = () => {
+    controller.abort(callerSignal?.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+  };
+
+  if (callerSignal?.aborted) {
+    onCallerAbort();
+  } else {
+    callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+  }
+
+  const timer = setTimeout(onTimeout, timeoutMs);
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener("abort", onCallerAbort);
+    },
+  };
+}
 
 const GOOGLE_AUTHORIZATION_ENDPOINT =
   "https://accounts.google.com/o/oauth2/v2/auth";
@@ -97,6 +134,7 @@ export async function completeGoogleAuthorization(
   response: NextResponse,
   state: string,
   code: string,
+  callerSignal?: AbortSignal,
 ) {
   const transaction = await consumeOAuthTransaction(state);
 
@@ -121,22 +159,55 @@ export async function completeGoogleAuthorization(
 
   const { clientId, clientSecret, redirectUri } = getGoogleConfig();
 
-  const tokenResponse = await fetch(GOOGLE_TOKEN_ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-    },
-    body: new URLSearchParams({
-      client_id: clientId,
-      client_secret: clientSecret,
-      code,
-      code_verifier: transaction.codeVerifier,
-      grant_type: "authorization_code",
-      redirect_uri: redirectUri,
-    }),
-  });
+  const timeoutHandle = createOAuthTimeoutSignal(
+    GOOGLE_OAUTH_TIMEOUTS.tokenExchangeMs,
+    callerSignal,
+  );
+  let tokenResponse: Response;
+  let tokenPayload: unknown;
+  try {
+    try {
+      tokenResponse = await fetch(GOOGLE_TOKEN_ENDPOINT, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          client_id: clientId,
+          client_secret: clientSecret,
+          code,
+          code_verifier: transaction.codeVerifier,
+          grant_type: "authorization_code",
+          redirect_uri: redirectUri,
+        }),
+        signal: timeoutHandle.signal,
+      });
+    } catch (error) {
+      if (timeoutHandle.didTimeout()) {
+        throw new GoogleApiError({
+          category: "TIMEOUT",
+          retryable: true,
+          mayHaveExecuted: false,
+          operation: "oauth.token",
+          message: "Google authorization token exchange timed out.",
+        });
+      }
+      if (callerSignal?.aborted) {
+        throw callerSignal.reason ?? error;
+      }
+      throw new GoogleApiError({
+        category: "NETWORK_ERROR",
+        retryable: true,
+        mayHaveExecuted: false,
+        operation: "oauth.token",
+        message: "Google authorization could not be completed.",
+      });
+    }
 
-  const tokenPayload: unknown = await tokenResponse.json().catch(() => null);
+    tokenPayload = await tokenResponse.json().catch(() => null);
+  } finally {
+    timeoutHandle.cleanup();
+  }
 
   if (
     !tokenResponse.ok ||
@@ -197,21 +268,54 @@ export async function completeGoogleAuthorization(
   setSessionCookie(response, sessionToken);
 }
 
-export async function revokeGoogleToken(token: string): Promise<void> {
+export async function revokeGoogleToken(
+  token: string,
+  callerSignal?: AbortSignal,
+): Promise<void> {
   const { clientId } = getGoogleConfig();
+  const timeoutHandle = createOAuthTimeoutSignal(
+    GOOGLE_OAUTH_TIMEOUTS.revokeMs,
+    callerSignal,
+  );
 
-  const response = await fetch(GOOGLE_REVOCATION_ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-    },
-    body: new URLSearchParams({
-      token,
-      client_id: clientId,
-    }),
-  });
+  try {
+    let response: Response;
+    try {
+      response = await fetch(GOOGLE_REVOCATION_ENDPOINT, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          token,
+          client_id: clientId,
+        }),
+        signal: timeoutHandle.signal,
+      });
+    } catch (error) {
+      if (timeoutHandle.didTimeout()) {
+        throw new GoogleApiError({
+          category: "TIMEOUT",
+          retryable: false,
+          mayHaveExecuted: false,
+          message: "Google token revocation timed out.",
+        });
+      }
+      if (callerSignal?.aborted) {
+        throw callerSignal.reason ?? error;
+      }
+      throw new GoogleApiError({
+        category: "NETWORK_ERROR",
+        retryable: false,
+        mayHaveExecuted: false,
+        message: "Google token revocation failed.",
+      });
+    }
 
-  if (!response.ok) {
-    throw new Error("Google token revocation failed.");
+    if (!response.ok) {
+      throw new Error("Google token revocation failed.");
+    }
+  } finally {
+    timeoutHandle.cleanup();
   }
 }
