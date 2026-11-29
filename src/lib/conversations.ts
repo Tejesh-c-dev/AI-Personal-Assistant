@@ -1,9 +1,14 @@
 import "server-only";
 
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, sql } from "drizzle-orm";
 
 import { getDatabase } from "./db";
 import { conversations, messages, type Conversation, type Message } from "./db/schema";
+import {
+  HISTORY_OMISSION_MARKER,
+  MAX_HISTORY_MESSAGES,
+  MAX_HISTORY_MESSAGE_CHARS,
+} from "./adk/history-limits";
 
 export const BOTH_SENTINEL = "both" as const;
 export type Account = string;
@@ -135,12 +140,39 @@ export async function findConversationByIdAndSessionId(id: string, userId: strin
   return conversation ?? null;
 }
 
-export async function getConversationMessages(conversationId: string, limit = 20): Promise<Message[]> {
+export async function getConversationMessages(
+  userId: string,
+  conversationId: string,
+  limit = MAX_HISTORY_MESSAGES,
+): Promise<Message[]> {
+  const retainedChars = MAX_HISTORY_MESSAGE_CHARS - HISTORY_OMISSION_MARKER.length;
+  const prefixChars = Math.ceil(retainedChars / 2);
+  const suffixChars = retainedChars - prefixChars;
   const db = getDatabase();
   const rows = await db
-    .select()
+    .select({
+      id: messages.id,
+      conversationId: messages.conversationId,
+      role: messages.role,
+      content: sql<string>`case
+        when length(${messages.content}) > ${MAX_HISTORY_MESSAGE_CHARS} then
+          substring(${messages.content} from 1 for ${prefixChars})
+          || ${HISTORY_OMISSION_MARKER}
+          || substring(
+            ${messages.content}
+            from length(${messages.content}) - ${suffixChars - 1}
+            for ${suffixChars}
+          )
+        else ${messages.content}
+      end`,
+      createdAt: messages.createdAt,
+    })
     .from(messages)
-    .where(eq(messages.conversationId, conversationId))
+    .innerJoin(conversations, eq(messages.conversationId, conversations.id))
+    .where(and(
+      eq(messages.conversationId, conversationId),
+      eq(conversations.userId, userId),
+    ))
     .orderBy(desc(messages.createdAt))
     .limit(limit);
   return rows.reverse();

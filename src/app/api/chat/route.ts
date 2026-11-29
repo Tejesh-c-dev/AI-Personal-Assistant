@@ -370,6 +370,7 @@ async function handlePost(request: Request, requestId: string) {
     let priorMessages;
     try {
       priorMessages = await getConversationMessages(
+        authenticatedUser.id,
         conversation.id,
         MAX_HISTORY_MESSAGES,
       );

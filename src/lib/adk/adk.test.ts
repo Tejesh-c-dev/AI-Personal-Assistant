@@ -103,7 +103,8 @@ vi.mock("../google-write-approvals", () => ({
 import { buildReadTools } from "./read-tools";
 import { buildProposalTools } from "./proposal-tools";
 import { handleConfirmation, parseConfirmationCommand } from "./confirmation-handler";
-import { hydrateSession, extractFinalResponse, APP_NAME, MAX_HISTORY_MESSAGES } from "./session-hydration";
+import { hydrateSession, extractFinalResponse, APP_NAME, MAX_HISTORY_CHARS, MAX_HISTORY_MESSAGES } from "./session-hydration";
+import { HISTORY_OMISSION_MARKER, MAX_HISTORY_MESSAGE_CHARS } from "./history-limits";
 import { createRequestScopedRunner, getAdkModel } from "./agent-runner";
 import { InMemorySessionService, createEvent } from "@google/adk";
 import type { Message, User, Conversation } from "../db/schema";
@@ -1129,6 +1130,69 @@ describe("ADK Integration & Security Suite", () => {
 
       expect(session.events.length).toBe(MAX_HISTORY_MESSAGES);
       expect(session.events[0].content?.parts?.[0]?.text).toBe("Message 10");
+    });
+
+    it("hydrates an empty conversation without adding history events", async () => {
+      const sessionService = new InMemorySessionService();
+
+      const session = await hydrateSession(
+        sessionService,
+        dummyUser.id,
+        dummyConversation.id,
+        [],
+      );
+
+      expect(session.events).toEqual([]);
+    });
+
+    it("keeps the newest complete turns within the character budget", async () => {
+      const sessionService = new InMemorySessionService();
+      const messages: Message[] = Array.from({ length: 6 }, (_, index) => ({
+        id: `m-${index}`,
+        conversationId: dummyConversation.id,
+        role: index % 2 === 0 ? "user" : "assistant",
+        content: `${index % 2 === 0 ? "u" : "a"}${Math.floor(index / 2)}${"x".repeat(5_998)}`,
+        createdAt: new Date(Date.now() + index * 1000),
+      }));
+
+      const session = await hydrateSession(
+        sessionService,
+        dummyUser.id,
+        dummyConversation.id,
+        messages,
+      );
+      const hydratedTexts = session.events.map((event) => event.content?.parts?.[0]?.text);
+
+      expect(hydratedTexts).toHaveLength(4);
+      expect(hydratedTexts[0]).toMatch(/^u1/);
+      expect(hydratedTexts[1]).toMatch(/^a1/);
+      expect(hydratedTexts[2]).toMatch(/^u2/);
+      expect(hydratedTexts[3]).toMatch(/^a2/);
+      expect(hydratedTexts.join("").length).toBe(MAX_HISTORY_CHARS);
+    });
+
+    it("caps oversized messages while retaining their beginning and end", async () => {
+      const sessionService = new InMemorySessionService();
+      const oversizedMessage: Message = {
+        id: "m-oversized",
+        conversationId: dummyConversation.id,
+        role: "user",
+        content: `BEGIN${"x".repeat(MAX_HISTORY_MESSAGE_CHARS * 2)}END`,
+        createdAt: new Date(),
+      };
+
+      const session = await hydrateSession(
+        sessionService,
+        dummyUser.id,
+        dummyConversation.id,
+        [oversizedMessage],
+      );
+      const hydratedText = session.events[0].content?.parts?.[0]?.text ?? "";
+
+      expect(hydratedText).toHaveLength(MAX_HISTORY_MESSAGE_CHARS);
+      expect(hydratedText.startsWith("BEGIN")).toBe(true);
+      expect(hydratedText).toContain(HISTORY_OMISSION_MARKER);
+      expect(hydratedText.endsWith("END")).toBe(true);
     });
 
     it("extractFinalResponse extracts text parts correctly from ADK events", () => {

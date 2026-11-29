@@ -471,7 +471,11 @@ describe("POST /api/chat", () => {
       expect(response.status).toBe(200);
       const json = await response.json();
       expect(json).toEqual({ output: "Please connect a Google account before I can access Gmail." });
-      expect(conversationRepository.getConversationMessages).toHaveBeenCalledTimes(1);
+      expect(conversationRepository.getConversationMessages).toHaveBeenCalledWith(
+        "user-1",
+        "00000000-0000-4000-8000-000000000001",
+        20,
+      );
       expect(appendEvent).toHaveBeenCalledTimes(1);
       expect(appendEvent).toHaveBeenCalledWith(expect.objectContaining({
         event: expect.objectContaining({
@@ -504,6 +508,64 @@ describe("POST /api/chat", () => {
         trustedTime: expect.objectContaining({ timezone: "America/Los_Angeles", referenceInstant: expect.any(String) }),
       });
       expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("loads bounded history from the authenticated user's selected conversation when switching chats", async () => {
+      vi.stubEnv("USE_ADK", "true");
+      const firstConversation = {
+        id: "00000000-0000-4000-8000-000000000011",
+        sessionId: "00000000-0000-4000-8000-000000000012",
+        title: "First chat",
+        account: "personal",
+      };
+      const secondConversation = {
+        id: "00000000-0000-4000-8000-000000000021",
+        sessionId: "00000000-0000-4000-8000-000000000022",
+        title: "Second chat",
+        account: "personal",
+      };
+      vi.mocked(conversationRepository.findConversationBySessionId)
+        .mockResolvedValueOnce(firstConversation as never)
+        .mockResolvedValueOnce(secondConversation as never);
+      vi.mocked(conversationRepository.updateConversation)
+        .mockResolvedValueOnce(firstConversation as never)
+        .mockResolvedValueOnce(secondConversation as never);
+
+      const firstResponse = await POST(makeRequest({
+        message: "First conversation question",
+        sessionId: firstConversation.sessionId,
+        account: "personal",
+      }));
+      const secondResponse = await POST(makeRequest({
+        message: "Second conversation question",
+        sessionId: secondConversation.sessionId,
+        account: "personal",
+      }));
+
+      expect(firstResponse.status).toBe(200);
+      expect(secondResponse.status).toBe(200);
+      expect(conversationRepository.findConversationBySessionId).toHaveBeenNthCalledWith(
+        1,
+        "user-1",
+        firstConversation.sessionId,
+      );
+      expect(conversationRepository.findConversationBySessionId).toHaveBeenNthCalledWith(
+        2,
+        "user-1",
+        secondConversation.sessionId,
+      );
+      expect(conversationRepository.getConversationMessages).toHaveBeenNthCalledWith(
+        1,
+        "user-1",
+        firstConversation.id,
+        20,
+      );
+      expect(conversationRepository.getConversationMessages).toHaveBeenNthCalledWith(
+        2,
+        "user-1",
+        secondConversation.id,
+        20,
+      );
     });
 
     it("returns a deterministic connection instruction without invoking the model when no active account exists", async () => {
