@@ -55,7 +55,7 @@ describe("chat API helpers", () => {
     expect(parseAssistantResponse("  Hello there. ")).toBe("Hello there.");
   });
 
-  it("extracts the first non-empty output from the n8n response array", () => {
+  it("extracts the first non-empty output from a response array", () => {
     expect(
       parseAssistantResponse([
         { output: "  " },
@@ -76,11 +76,11 @@ describe("chat API helpers", () => {
 
   it("surfaces known API errors without displaying raw JSON", async () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(JSON.stringify({ error: "The n8n webhook is not configured." }), { status: 503 }),
+      new Response(JSON.stringify({ error: "The assistant is temporarily unavailable." }), { status: 503 }),
     );
 
     await expect(sendChatMessage("Hello", "conversation-uuid", "Personal", fetcher))
-      .rejects.toThrow("The n8n webhook is not configured.");
+      .rejects.toThrow("The assistant is temporarily unavailable.");
     expect(() => parseAssistantResponse({ unexpected: { raw: "data" } }))
       .toThrow("The assistant returned an unsupported response.");
   });

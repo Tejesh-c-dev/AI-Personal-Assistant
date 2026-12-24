@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { createRequestScopedRunner } from "./agent-runner";
 import { buildWebSearch } from "./web-search";
 import { mapToolToActivityLabel } from "./activity-mapper";
 
@@ -52,4 +53,45 @@ it("sanitizes network, timeout and API failures", async () => {
   for (let i = 0; i < 3; i++) {
     expect(await search()).toEqual({ error: "Web search is currently unavailable.", retryable: false });
   }
+});
+
+it("completes a public search through the ADK runner without Google credentials", async () => {
+  vi.stubEnv("LLM_PROVIDER", "openrouter");
+  vi.stubEnv("OPENROUTER_MODEL", "synthetic/model");
+  vi.stubEnv("OPENROUTER_API_KEY", "test-model-key");
+  vi.stubEnv("TAVILY_API_KEY", "test-search-key");
+  const source = "https://example.org/news";
+  const post = vi.fn()
+    .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: null, tool_calls: [{
+      id: "search-1", type: "function", function: { name: "web_search", arguments: JSON.stringify({ query: "public news" }) },
+    }] } }] }))
+    .mockResolvedValueOnce(Response.json({ results: [{ title: "News", url: source, content: "Public information" }] }))
+    .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: "Source " + source } }] }));
+  vi.stubGlobal("fetch", post);
+  const message = "Search public news";
+  const { runner, sessionService, appName } = createRequestScopedRunner({
+    user: { id: "user" } as never, conversation: { id: "conversation" } as never,
+    selectedAccount: "personal", connectedLabels: [], message,
+  });
+  const session = { userId: "user", sessionId: "conversation" };
+  await sessionService.createSession({ appName, ...session });
+  const output: string[] = [];
+  try {
+    for await (const event of runner.runAsync({ ...session, newMessage: { role: "user", parts: [{ text: message }] } })) {
+      for (const part of event.content?.parts ?? []) if (part.text) output.push(part.text);
+    }
+  } finally {
+    await runner.close();
+  }
+  expect(output).toContain("Source " + source);
+  expect(post).toHaveBeenCalledTimes(3);
+  expect(post.mock.calls[1][0]).toBe("https://api.tavily.com/search");
+  for (const index of [0, 2]) {
+    const body = post.mock.calls[index][1].body;
+    expect(body).not.toContain("test-search-key");
+    expect(JSON.parse(body).provider).toEqual({
+      zdr: true, data_collection: "deny", require_parameters: true, allow_fallbacks: false,
+    });
+  }
+  expect(post.mock.calls[2][1].body).toContain(source);
 });

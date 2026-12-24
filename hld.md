@@ -6,16 +6,13 @@
 **Architecture direction:** Next.js + Google ADK TypeScript + existing
 Google security broker + Neon PostgreSQL\
 **Status:** Approved architecture direction; implementation pending\
-**Scope:** Phase 3 --- replace n8n orchestration with in-process ADK
-orchestration
+**Scope:** In-process ADK orchestration
 
 ------------------------------------------------------------------------
 
 ## 1. Purpose
 
-This document defines the target architecture for replacing the current
-n8n-based agent orchestration with Google ADK TypeScript inside the
-existing Next.js application.
+This document describes Google ADK TypeScript inside the Next.js application.
 
 The goal is not to redesign the whole product. The goal is to introduce
 an agent orchestration layer while preserving the security, identity,
@@ -46,8 +43,7 @@ Node.js backend.
     application.
 -   The application already owns the Google account records, encrypted
     refresh tokens, capability system, and write approvals.
--   In-process orchestration removes the n8n webhook from the request
-    path.
+-   The Next.js process runs the agent directly.
 -   A separate agent server would introduce another deployment,
     service-to-service authentication, network boundary, and operational
     dependency.
@@ -146,18 +142,9 @@ The exact ADK TypeScript session API must be implemented using the
 installed package's types and documentation. The same session-service
 instance that is hydrated must be supplied to the Runner.
 
-### 2.6 Migrate incrementally and retain n8n as rollback reference
+### 2.6 Verify native orchestration
 
-**Decision:** Implement and verify ADK before decommissioning n8n.
-
-**Reasoning:**
-
-A complete cutover before testing would combine too many risks:
-package/runtime compatibility, tool authorization, session hydration,
-model integration, and route migration.
-
-The staged approach proves the security path first and keeps the current
-workflow available until the replacement passes end-to-end verification.
+Test tool authorization, session hydration, provider integration and chat responses independently.
 
 ------------------------------------------------------------------------
 
@@ -165,7 +152,7 @@ workflow available until the replacement passes end-to-end verification.
 
 ### 3.1 Goals
 
-1.  Replace n8n orchestration with Google ADK TypeScript.
+1.  Run chat through Google ADK TypeScript.
 2.  Preserve the existing Next.js chat API contract.
 3.  Preserve multi-user and multi-account isolation.
 4.  Support Gmail, Calendar, and Docs read operations.
@@ -185,7 +172,6 @@ This phase does not include:
 -   Introducing Redis, queues, or a separate agent microservice.
 -   Replacing Drizzle or PostgreSQL.
 -   Redesigning the chat UI.
--   Decommissioning n8n before ADK verification.
 -   Deploying to production as part of local implementation.
 
 ------------------------------------------------------------------------
@@ -588,7 +574,7 @@ release must not be assumed compatible.
 -   Return clear application errors when authentication, account
     validation, authorization, model invocation, or Google operations
     fail.
--   Never fall back silently to n8n.
+-   Report provider failures without switching engines.
 -   Do not log access tokens, refresh tokens, capability JWTs, full
     private message bodies, or document contents.
 -   Log safe operational metadata such as operation category, duration,
@@ -634,24 +620,22 @@ automated tests.
 
 -   Implement proposal-only write tools.
 -   Implement deterministic confirmation execution in the backend.
--   Replace n8n invocation in `/api/chat` with ADK Runner execution.
+-   Invoke the ADK Runner in `/api/chat`.
 -   Preserve the existing JSON response contract.
 
 **Exit condition:** Read and approval-based write workflows work through
-the application without n8n in the request path.
+the application using native tools.
 
-### Phase 3E --- End-to-end verification and n8n retirement
+### Phase 3E --- End-to-end verification
 
 -   Verify multi-user and multi-account isolation.
 -   Verify approval ownership, expiry, single-use behaviour, and exact
     payload binding.
 -   Run regression tests, type checking, linting, and production build.
 -   Perform controlled end-to-end tests.
--   Obtain explicit approval before deleting the n8n workflow or its
-    environment variables.
+-   Check public search with and without connected Google accounts.
 
-**Exit condition:** ADK is verified as the production orchestration path
-and n8n can be safely retired.
+**Exit condition:** ADK handles all standard turns.
 
 ------------------------------------------------------------------------
 
@@ -717,10 +701,6 @@ Do not weaken existing tests to make the migration pass.
                     Gemini            multi-provider    integration
                     configuration     routing           complexity.
 
-  Migration         Staged            Immediate n8n     Preserves
-                    replacement       deletion          rollback until
-                                                        parity is
-                                                        demonstrated.
 
   UI contract       Existing JSON     Immediate         Avoids unrelated
                     response          streaming/UI      client changes.
@@ -741,7 +721,7 @@ Phase 3 is complete only when:
 7.  Existing regression tests, type checking, linting, and production
     build pass.
 8.  The existing chat client remains compatible.
-9.  n8n remains available until explicit retirement approval.
+9.  Provider failures produce safe errors.
 10. No production deployment or remote database mutation occurs without
     separate authorization.
 

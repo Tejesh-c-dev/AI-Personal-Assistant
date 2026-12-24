@@ -66,7 +66,7 @@ The application must support multiple independent users. Each user must have acc
 - Keep the existing Next.js application.
 - Keep the existing Neon database.
 - Preserve existing Drizzle migrations.
-- Replace n8n with ADK.
+- Run chat directly through Google ADK.
 - Use Gemini initially.
 - Design a provider abstraction, but verify actual provider compatibility.
 - Prefer free-tier services.
@@ -965,7 +965,7 @@ Implementation must follow this exact sequence.
 | 8 | Conversation and memory | Persistent isolated sessions |
 | 9 | Frontend integration | Complete user experience |
 | 10 | Production testing | Regression and security tests pass |
-| 11 | Deployment and n8n removal | ADK-only deployment verified |
+| 11 | Deployment readiness | ADK-only operation verified |
 
 ---
 
@@ -984,9 +984,7 @@ Do not rebuild working components without a technical reason.
 | Google API broker | Preserve and adapt |
 | Approval infrastructure | Preserve and adapt |
 | Conversation infrastructure | Preserve and adapt |
-| n8n webhook | Replace |
-| Cloudflare tunnel | Remove after cutover |
-| n8n workflows | Archive until parity is verified |
+| Public search | Server-side Tavily REST tool |
 
 Before modifying anything, inspect the existing implementation.
 
@@ -994,31 +992,9 @@ Do not assume that an existing feature is broken merely because the architecture
 
 ---
 
-# 19. n8n Migration Strategy
+# 19. Native orchestration
 
-Replace n8n with Google ADK.
-
-However, do not remove n8n immediately.
-
-Migration sequence:
-
-1. Audit existing n8n workflows.
-2. Document all existing operations.
-3. Map operations to ADK tools.
-4. Implement equivalent functionality.
-5. Run integration tests.
-6. Run security tests.
-7. Compare results.
-8. Verify all required functionality.
-9. Switch production traffic.
-10. Remove n8n webhook integration.
-11. Remove obsolete environment variables.
-12. Remove Cloudflare tunnel dependencies.
-13. Archive old workflows.
-
-Do not delete existing workflows until replacement functionality is verified.
-
----
+ADK handles ordinary turns. The application handles confirmations directly. See README.md for server configuration and search privacy.
 
 # 20. Features Postponed Beyond Version 1
 
@@ -1060,7 +1036,7 @@ Before writing new implementation code, perform a read-only repository audit.
 10. Inspect approval implementation.
 11. Inspect conversations and sessions.
 12. Inspect existing tests.
-13. Inspect n8n integration.
+13. Inspect native ADK integration.
 14. Identify obsolete code.
 15. Identify security vulnerabilities.
 
@@ -1094,7 +1070,7 @@ Document:
 
 Document:
 
-- n8n to ADK migration.
+- Native chat and search verification.
 - Existing broker integration.
 - Session migration.
 - Model integration.
@@ -1262,7 +1238,7 @@ Each task must specify:
 - [ ] Production Google integrations work.
 - [ ] Security tests pass.
 - [ ] Regression tests pass.
-- [ ] n8n dependency removed after verified cutover.
+- [ ] Verify native execution in each deployment environment.
 
 ---
 

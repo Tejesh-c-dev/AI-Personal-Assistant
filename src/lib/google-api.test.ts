@@ -115,7 +115,10 @@ describe("Google API broker", () => {
     expect(mocks.findGoogleAccount).not.toHaveBeenCalled();
   });
 
-  it("binds signed capabilities to user, label, operation, and expiry", async () => {
+  it("binds signed capabilities to user, label, operation, and expiry", async ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.setSystemTime(new Date("2026-01-02T00:00:00Z"));
     process.env.GOOGLE_CAPABILITY_SECRET = "a-test-secret-that-is-at-least-32-characters-long";
     const token = await issueGoogleCapability("user-1", "personal", ["gmail.search"], 1);
     mocks.findGoogleAccount.mockResolvedValue(account({ id: "replacement-account" }));
@@ -127,7 +130,7 @@ describe("Google API broker", () => {
     await expect(verifyGoogleCapability(token, "user-2", "personal", "gmail.search")).rejects.toMatchObject({ code: "INVALID_REQUEST" });
     await expect(verifyGoogleCapability(token, "user-1", "official", "gmail.search")).rejects.toMatchObject({ code: "INVALID_REQUEST" });
     await expect(verifyGoogleCapability(token, "user-1", "personal", "gmail.get")).rejects.toMatchObject({ code: "INVALID_REQUEST" });
-    await new Promise((resolve) => setTimeout(resolve, 1100));
+    vi.setSystemTime(Date.now() + 1000);
     await expect(verifyGoogleCapability(token, "user-1", "personal", "gmail.search")).rejects.toMatchObject({ code: "INVALID_REQUEST" });
   });
 
