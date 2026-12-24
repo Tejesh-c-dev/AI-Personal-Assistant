@@ -107,10 +107,8 @@ describe("POST /api/chat", () => {
   });
 
   it("logs successful requests with a server-generated correlated ID and no request content", async () => {
-    vi.stubEnv("USE_ADK", "false");
-    vi.stubEnv("N8N_WEBHOOK_URL", "http://localhost:5678/webhook/chat");
-    vi.stubEnv("N8N_WEBHOOK_SECRET", "synthetic-webhook-secret");
-    globalThis.fetch = vi.fn().mockResolvedValue(Response.json({ output: "Done" }));
+    vi.stubEnv("TAVILY_API_KEY", "synthetic-search-key");
+    mockAssistant("Done");
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
     const syntheticPrompt = "synthetic private email subject";
 
@@ -137,7 +135,7 @@ describe("POST /api/chat", () => {
       statusCode: 200,
     }));
     expect(JSON.stringify(events)).not.toContain(syntheticPrompt);
-    expect(JSON.stringify(events)).not.toContain("synthetic-webhook-secret");
+    expect(JSON.stringify(events)).not.toContain("synthetic-search-key");
   });
 
   it("logs failed requests with sanitized categories", async () => {
@@ -161,10 +159,8 @@ describe("POST /api/chat", () => {
   });
 
   it("keeps chat execution working when the logging sink throws", async () => {
-    vi.stubEnv("USE_ADK", "false");
-    vi.stubEnv("N8N_WEBHOOK_URL", "http://localhost:5678/webhook/chat");
-    vi.stubEnv("N8N_WEBHOOK_SECRET", "synthetic-webhook-secret");
-    globalThis.fetch = vi.fn().mockResolvedValue(Response.json({ output: "Done" }));
+    vi.stubEnv("TAVILY_API_KEY", "synthetic-search-key");
+    mockAssistant("Done");
     vi.spyOn(console, "info").mockImplementation(() => {
       throw new Error("synthetic logging sink failure");
     });
@@ -179,14 +175,9 @@ describe("POST /api/chat", () => {
     await expect(response.json()).resolves.toEqual({ output: "Done" });
   });
 
-  it("forwards the account instruction and preserves a valid upstream response", async () => {
-    vi.stubEnv("USE_ADK", "false");
-    vi.stubEnv("N8N_WEBHOOK_URL", "http://localhost:5678/webhook/chat");
-    vi.stubEnv("N8N_WEBHOOK_SECRET", "test-webhook-secret");
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ output: "Done" }), { status: 200 }),
-    );
-    globalThis.fetch = fetchMock;
+  it("persists both sides of the native turn and sets the active conversation cookie", async () => {
+    mockAssistant("Done");
+    globalThis.fetch = vi.fn();
 
     const response = await POST(
       makeRequest({
@@ -197,10 +188,10 @@ describe("POST /api/chat", () => {
     );
 
     expect(response.status).toBe(200);
-    expect(adkMocks.createRunner).not.toHaveBeenCalled();
+    expect(adkMocks.createRunner).toHaveBeenCalledOnce();
     const responseBody = await response.json();
     expect(responseBody).toEqual({ output: "Done" });
-    expect(JSON.stringify(responseBody)).not.toContain("test-webhook-secret");
+    expect(JSON.stringify(responseBody)).not.toContain("synthetic-search-key");
     expect(conversationRepository.createConversation).toHaveBeenCalledWith({
       userId: "user-1",
       sessionId: "00000000-0000-4000-8000-000000000002",
@@ -217,82 +208,31 @@ describe("POST /api/chat", () => {
       role: "assistant",
       content: "Done",
     });
-    expect(fetchMock).toHaveBeenCalledWith(
-      "http://localhost:5678/webhook/chat",
-      expect.objectContaining({
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-N8N-Webhook-Secret": "test-webhook-secret",
-          "ngrok-skip-browser-warning": "true",
-        },
-        body: JSON.stringify({
-          sessionId: "00000000-0000-4000-8000-000000000001",
-          userId: "user-1",
-          googleBrokerUrl: "http://localhost/api/google/broker",
-          googleCapabilities: {},
-          googleProposalCapabilities: {},
-          approvedWrite: null,
-          user: "Use only the Personal account for Google operations.\n\nCheck my emails",
-        }),
-      }),
-    );
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(response.headers.get("Set-Cookie")).toContain("active_conversation_id=");
   });
 
-  it("fails closed when the webhook secret is missing", async () => {
-    vi.stubEnv("N8N_WEBHOOK_URL", "http://localhost:5678/webhook/chat");
-    const fetchMock = vi.fn();
-    globalThis.fetch = fetchMock;
-
-    const response = await POST(
-      makeRequest({
-        message: "Hello",
-        sessionId: "00000000-0000-4000-8000-000000000002",
-        account: "personal",
-      }),
-    );
-
-    expect(response.status).toBe(503);
-    await expect(response.json()).resolves.toEqual({
-      error: "The n8n webhook secret is not configured.",
+  it.each(["personal", "official", "both"])("limits %s to connected accounts", async (account) => {
+    vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([
+      { label: "personal", status: "active" }, { label: "official", status: "active" },
+    ] as never);
+    const runAsync = vi.fn(async function* () {
+      yield createEvent({ invocationId: "test", author: "personal_assistant", content: { role: "model", parts: [{ text: "Done" }] } });
     });
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ["personal", "Use only the Personal account for Google operations."],
-    ["official", "Use only the Official account for Google operations."],
-    ["both", "For read operations, use both connected accounts and label their results. For writes, use only an explicitly selected account."],
-  ] as const)("preserves the %s account workflow instruction", async (account, instruction) => {
-    vi.stubEnv("N8N_WEBHOOK_URL", "http://localhost:5678/webhook/chat");
-    vi.stubEnv("N8N_WEBHOOK_SECRET", "test-webhook-secret");
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ output: "Done" }), { status: 200 }),
-    );
-    globalThis.fetch = fetchMock;
-
-    await POST(
-      makeRequest({
-        message: "Check my emails",
-        sessionId: "00000000-0000-4000-8000-000000000002",
-        account,
-      }),
-    );
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      "http://localhost:5678/webhook/chat",
-      expect.objectContaining({
-        body: JSON.stringify({
-          sessionId: "00000000-0000-4000-8000-000000000001",
-          userId: "user-1",
-          googleBrokerUrl: "http://localhost/api/google/broker",
-          googleCapabilities: {},
-          googleProposalCapabilities: {},
-          approvedWrite: null,
-          user: `${instruction}\n\nCheck my emails`,
-        }),
-      }),
-    );
+    adkMocks.createRunner.mockReturnValueOnce({
+      runner: { runAsync },
+      sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }) },
+    });
+    const response = await POST(makeRequest({
+      message: "Check my emails", sessionId: "00000000-0000-4000-8000-000000000002", account,
+    }));
+    expect(response.status).toBe(200);
+    const instruction = account === "both"
+      ? "For read operations, use only these connected accounts: personal, official. Label their results. For writes, use only an explicitly selected account."
+      : `Use only the ${account === "personal" ? "Personal" : "Official"} account for Google operations.`;
+    expect(runAsync).toHaveBeenCalledWith(expect.objectContaining({
+      newMessage: expect.objectContaining({ parts: [{ text: instruction + "\n\nCheck my emails" }] }),
+    }));
   });
 
   it.each([
@@ -318,128 +258,23 @@ describe("POST /api/chat", () => {
     expect(response.status).toBe(400);
   });
 
-  it("returns 503 when the webhook URL is missing", async () => {
-    const response = await POST(
-      makeRequest({
-        message: "Hello",
-        sessionId: "00000000-0000-4000-8000-000000000002",
-        account: "official",
-      }),
-    );
-
-    expect(response.status).toBe(503);
+  it("uses a 150-second default agent deadline", async () => {
+    vi.stubEnv("CHAT_TIMEOUT_MS", "");
+    const timer = vi.spyOn(globalThis, "setTimeout");
+    try {
+      mockAssistant("Done");
+      const response = await POST(makeRequest({
+        message: "Hello", sessionId: "00000000-0000-4000-8000-000000000002", account: "personal",
+      }));
+      expect(response.status).toBe(200);
+      expect(timer).toHaveBeenCalledWith(expect.any(Function), 150_000);
+    } finally {
+      timer.mockRestore();
+    }
   });
 
-  it("returns a safe 502 for an upstream HTTP error", async () => {
-    vi.stubEnv("N8N_WEBHOOK_URL", "http://localhost:5678/webhook/chat");
-    vi.stubEnv("N8N_WEBHOOK_SECRET", "test-webhook-secret");
-    globalThis.fetch = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ message: "Workflow failed" }), {
-        status: 500,
-      }),
-    );
-
-    const response = await POST(
-      makeRequest({
-        message: "Hello",
-        sessionId: "00000000-0000-4000-8000-000000000002",
-        account: "both",
-      }),
-    );
-
-    expect(response.status).toBe(502);
-    await expect(response.json()).resolves.toEqual({ error: "The chat provider could not complete your request." });
-  });
-
-  it("returns 502 when the upstream request fails", async () => {
-    vi.stubEnv("N8N_WEBHOOK_URL", "http://localhost:5678/webhook/chat");
-    vi.stubEnv("N8N_WEBHOOK_SECRET", "test-webhook-secret");
-    globalThis.fetch = vi.fn().mockRejectedValue(new Error("connection refused"));
-
-    const response = await POST(
-      makeRequest({
-        message: "Hello",
-        sessionId: "00000000-0000-4000-8000-000000000002",
-        account: "personal",
-      }),
-    );
-
-    expect(response.status).toBe(502);
-  });
-
-  it("returns 504 when the upstream request times out", async () => {
-    vi.stubEnv("N8N_WEBHOOK_URL", "http://localhost:5678/webhook/chat");
-    vi.stubEnv("N8N_WEBHOOK_SECRET", "test-webhook-secret");
-    vi.stubEnv("N8N_WEBHOOK_TIMEOUT_MS", "1");
-    globalThis.fetch = vi.fn(
-      (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> =>
-        new Promise<Response>((_, reject) => {
-          init?.signal?.addEventListener("abort", () =>
-            reject(new DOMException("Aborted", "AbortError")),
-          );
-        }),
-    );
-
-    const response = await POST(
-      makeRequest({
-        message: "Hello",
-        sessionId: "00000000-0000-4000-8000-000000000002",
-        account: "personal",
-      }),
-    );
-
-    expect(response.status).toBe(504);
-  });
-
-  it("uses a 150-second default webhook timeout", async () => {
-    vi.useFakeTimers();
-    vi.stubEnv("N8N_WEBHOOK_URL", "http://localhost:5678/webhook/chat");
-    vi.stubEnv("N8N_WEBHOOK_SECRET", "test-webhook-secret");
-    globalThis.fetch = vi.fn(
-      (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> =>
-        new Promise<Response>((_, reject) => {
-          init?.signal?.addEventListener("abort", () =>
-            reject(new DOMException("Aborted", "AbortError")),
-          );
-        }),
-    );
-
-    const responsePromise = POST(
-      makeRequest({
-        message: "Hello",
-        sessionId: "00000000-0000-4000-8000-000000000002",
-        account: "personal",
-      }),
-    );
-    await vi.advanceTimersByTimeAsync(150_000);
-
-    await expect(responsePromise).resolves.toHaveProperty("status", 504);
-  });
-
-  it("returns 502 for an invalid upstream response", async () => {
-    vi.stubEnv("N8N_WEBHOOK_URL", "http://localhost:5678/webhook/chat");
-    vi.stubEnv("N8N_WEBHOOK_SECRET", "test-webhook-secret");
-    globalThis.fetch = vi.fn().mockResolvedValue(
-      new Response("not-json", {
-        status: 200,
-        headers: { "Content-Type": "text/plain" },
-      }),
-    );
-
-    const response = await POST(
-      makeRequest({
-        message: "Hello",
-        sessionId: "00000000-0000-4000-8000-000000000002",
-        account: "official",
-      }),
-    );
-
-    expect(response.status).toBe(502);
-  });
-
-  describe("Google ADK Orchestration (USE_ADK=true)", () => {
-    it("routes confirmation command to handleConfirmation when USE_ADK=true", async () => {
-      vi.stubEnv("USE_ADK", "true");
+  describe("Google ADK Orchestration", () => {
+    it("routes confirmation command to handleConfirmation", async () => {
       adkMocks.handleConfirmation.mockResolvedValueOnce({ output: "✓ Email sent successfully via your 'personal' account." });
 
       const response = await POST(
@@ -461,8 +296,7 @@ describe("POST /api/chat", () => {
       });
     });
 
-    it("keeps textual confirmation deterministic when the legacy chat provider is enabled", async () => {
-      vi.stubEnv("USE_ADK", "false");
+    it("keeps textual confirmation deterministic without a model call", async () => {
       adkMocks.handleConfirmation.mockResolvedValueOnce({ output: "Email sent." });
       const fetchMock = vi.fn();
       globalThis.fetch = fetchMock;
@@ -477,7 +311,6 @@ describe("POST /api/chat", () => {
     });
 
     it("returns a stable client error when confirmation validation fails", async () => {
-      vi.stubEnv("USE_ADK", "true");
       adkMocks.handleConfirmation.mockRejectedValueOnce(new Error("Account mismatch"));
 
       const response = await POST(
@@ -496,7 +329,6 @@ describe("POST /api/chat", () => {
     });
 
     it("returns a safe server error when confirmation execution fails", async () => {
-      vi.stubEnv("USE_ADK", "true");
       adkMocks.handleConfirmation.mockRejectedValueOnce(new Error("provider token SQL stack"));
       const response = await POST(makeRequest({
         message: "CONFIRM 11111111-2222-4333-8444-555555555555",
@@ -509,10 +341,7 @@ describe("POST /api/chat", () => {
       expect(body).not.toMatch(/provider token|SQL|stack/);
     });
 
-    it("executes ADK runner when USE_ADK=true for normal chat turn", async () => {
-      vi.stubEnv("USE_ADK", "true");
-      vi.stubEnv("N8N_WEBHOOK_URL", "http://localhost:5678/webhook/chat");
-      vi.stubEnv("N8N_WEBHOOK_SECRET", "test-webhook-secret");
+    it("executes ADK runner for normal chat turn", async () => {
       const fetchMock = vi.fn();
       globalThis.fetch = fetchMock;
       const priorMessage = {
@@ -600,7 +429,6 @@ describe("POST /api/chat", () => {
     });
 
     it("loads bounded history from the authenticated user's selected conversation when switching chats", async () => {
-      vi.stubEnv("USE_ADK", "true");
       const firstConversation = {
         id: "00000000-0000-4000-8000-000000000011",
         sessionId: "00000000-0000-4000-8000-000000000012",
@@ -660,7 +488,6 @@ describe("POST /api/chat", () => {
     });
 
     it.each(["Hello", "Search public news", "Check my email"])("runs without Google access for %s", async (message) => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "revoked" }] as never);
       const output = message === "Check my email" ? "Connect a Google account." : "Assistant answer";
       mockAssistant(output);
@@ -674,7 +501,6 @@ describe("POST /api/chat", () => {
     });
 
     it("normalizes mixed-case selected and connected labels before creating tools", async () => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "Work-Account", status: "active" }] as never);
       adkMocks.createRunner.mockReturnValueOnce({
         runner: { runAsync: async function* () {} },
@@ -687,7 +513,6 @@ describe("POST /api/chat", () => {
     });
 
     it("returns generic safe errors and request-correlated logs for runner failures", async () => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
       adkMocks.createRunner.mockImplementationOnce(() => { throw new Error("SQL private prompt capability-token"); });
       const log = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -706,7 +531,6 @@ describe("POST /api/chat", () => {
     });
 
     it("returns a safe hydration error", async () => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
       adkMocks.createRunner.mockReturnValueOnce({
         runner: { runAsync: async function* () {} },
@@ -730,7 +554,6 @@ describe("POST /api/chat", () => {
     });
 
     it("maps Google authorization failures to a safe 403", async () => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockRejectedValueOnce(new GoogleAuthorizationError("RECONNECT_REQUIRED"));
       const response = await POST(makeRequest({ message: "Hello", sessionId: "00000000-0000-4000-8000-000000000002", account: "personal" }));
       const body = await response.text();
@@ -740,7 +563,6 @@ describe("POST /api/chat", () => {
     });
 
     it("maps GoogleApiError TIMEOUT in non-streaming ADK execution to 504 and never reports reconnect-required", async () => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
       adkMocks.createRunner.mockReturnValueOnce({
         runner: {
@@ -767,8 +589,7 @@ describe("POST /api/chat", () => {
     });
 
     it.each(["timeout", "cancellation"] as const)("logs agent %s outcomes consistently", async (mode) => {
-      vi.stubEnv("USE_ADK", "true");
-      if (mode === "timeout") vi.stubEnv("N8N_WEBHOOK_TIMEOUT_MS", "5");
+      if (mode === "timeout") vi.stubEnv("CHAT_TIMEOUT_MS", "5");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
       const info = vi.spyOn(console, "info").mockImplementation(() => {});
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -852,7 +673,6 @@ describe("POST /api/chat", () => {
     });
 
     it.each(["DOMException", "Error"] as const)("classifies an agent %s AbortError as cancellation instead of a timeout", async (kind) => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       const error = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -893,7 +713,6 @@ describe("POST /api/chat", () => {
     });
 
     it("propagates an already-aborted client request without logging a timeout response", async () => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       const error = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -936,7 +755,6 @@ describe("POST /api/chat", () => {
     });
 
     it("streams agent AbortError as a cancellation with matching completion outcomes", async () => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
       const info = vi.spyOn(console, "info").mockImplementation(() => {});
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -974,8 +792,7 @@ describe("POST /api/chat", () => {
     });
 
     it("streams a genuine agent deadline as a timeout in both lifecycle events", async () => {
-      vi.stubEnv("USE_ADK", "true");
-      vi.stubEnv("N8N_WEBHOOK_TIMEOUT_MS", "5");
+      vi.stubEnv("CHAT_TIMEOUT_MS", "5");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
       const info = vi.spyOn(console, "info").mockImplementation(() => {});
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -1020,7 +837,6 @@ describe("POST /api/chat", () => {
     });
 
     it("keeps client-request aborts classified as cancellation while a stream is running", async () => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
       const info = vi.spyOn(console, "info").mockImplementation(() => {});
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -1069,7 +885,6 @@ describe("POST /api/chat", () => {
     });
 
     it("classifies a normally resolving streaming runner as cancellation after client abort", async () => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
       const info = vi.spyOn(console, "info").mockImplementation(() => {});
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -1123,7 +938,6 @@ describe("POST /api/chat", () => {
     });
 
     it("keeps ordinary streaming errors as failures with the existing SSE error event", async () => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
       const info = vi.spyOn(console, "info").mockImplementation(() => {});
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -1152,7 +966,6 @@ describe("POST /api/chat", () => {
     });
 
     it("closes a pre-aborted streaming request without invoking the runner or emitting SSE events", async () => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
       const info = vi.spyOn(console, "info").mockImplementation(() => {});
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -1191,7 +1004,6 @@ describe("POST /api/chat", () => {
     });
 
     it("maps non-timeout GoogleApiError in non-streaming ADK execution to sanitized 502", async () => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
       adkMocks.createRunner.mockReturnValueOnce({
         runner: {
@@ -1220,7 +1032,6 @@ describe("POST /api/chat", () => {
     });
 
     it("preserves GoogleInputValidationError 400 mapping in non-streaming ADK execution", async () => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
       adkMocks.createRunner.mockReturnValueOnce({
         runner: {
@@ -1238,7 +1049,6 @@ describe("POST /api/chat", () => {
     });
 
     it("maps GoogleApiError TIMEOUT in non-streaming confirmation to 504 without reconnect prompt", async () => {
-      vi.stubEnv("USE_ADK", "true");
       adkMocks.handleConfirmation.mockRejectedValueOnce(
         new GoogleApiError({
           category: "TIMEOUT",
@@ -1259,7 +1069,6 @@ describe("POST /api/chat", () => {
     });
 
     it("preserves GoogleAuthorizationError 403 mapping in non-streaming confirmation", async () => {
-      vi.stubEnv("USE_ADK", "true");
       adkMocks.handleConfirmation.mockRejectedValueOnce(new GoogleAuthorizationError("RECONNECT_REQUIRED"));
 
       const confirmationId = "00000000-0000-4000-8000-000000000099";
@@ -1289,7 +1098,6 @@ describe("POST /api/chat", () => {
     }
 
     it("streams events over SSE when requested via Accept header", async () => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
 
       const mockRunAsync = async function* () {
@@ -1353,7 +1161,6 @@ describe("POST /api/chat", () => {
     });
 
     it("emits tool activities and approval preview cards during streaming", async () => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
 
       const mockRunAsync = async function* () {
@@ -1494,7 +1301,6 @@ describe("POST /api/chat", () => {
     });
 
     it("streams confirmation execution over SSE", async () => {
-      vi.stubEnv("USE_ADK", "true");
       adkMocks.handleConfirmation.mockResolvedValueOnce({ output: "✓ Email sent successfully." });
 
       const confirmationId = "00000000-0000-4000-8000-000000000099";
@@ -1513,7 +1319,6 @@ describe("POST /api/chat", () => {
     });
 
     it("streams safe error event when confirmation fails", async () => {
-      vi.stubEnv("USE_ADK", "true");
       adkMocks.handleConfirmation.mockRejectedValueOnce(new Error("This approval has expired"));
 
       const confirmationId = "00000000-0000-4000-8000-000000000099";
@@ -1532,7 +1337,6 @@ describe("POST /api/chat", () => {
     });
 
     it.each(["Hello", "Search public news", "Check my email"])("streams without Google access for %s", async (message) => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([]);
       const output = message === "Check my email" ? "Connect a Google account." : "Assistant answer";
       mockAssistant(output, true);
@@ -1548,7 +1352,6 @@ describe("POST /api/chat", () => {
     });
 
     it("streams sanitized GoogleApiError TIMEOUT event without reconnect prompt", async () => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
       adkMocks.createRunner.mockReturnValueOnce({
         runner: {
@@ -1584,7 +1387,6 @@ describe("POST /api/chat", () => {
     });
 
     it("streams sanitized GoogleApiError event for non-timeout upstream failures", async () => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
       adkMocks.createRunner.mockReturnValueOnce({
         runner: {
@@ -1621,7 +1423,6 @@ describe("POST /api/chat", () => {
     });
 
     it("streams GoogleApiError TIMEOUT event during confirmation without reconnect prompt", async () => {
-      vi.stubEnv("USE_ADK", "true");
       adkMocks.handleConfirmation.mockRejectedValueOnce(
         new GoogleApiError({
           category: "TIMEOUT",
@@ -1649,7 +1450,6 @@ describe("POST /api/chat", () => {
     });
 
     it("preserves streaming GoogleAuthorizationError and GoogleInputValidationError error events", async () => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValue([{ label: "personal", status: "active" }] as never);
 
       adkMocks.createRunner.mockReturnValueOnce({
@@ -1704,7 +1504,6 @@ describe("POST /api/chat", () => {
         errorCategory: "upstream_auth",
       },
     ])("logs sanitized tool execution $name", async ({ toolResponse, outcome, errorCategory }) => {
-      vi.stubEnv("USE_ADK", "true");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
       const info = vi.spyOn(console, "info").mockImplementation(() => {});
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
