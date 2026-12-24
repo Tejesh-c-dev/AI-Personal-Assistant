@@ -1250,16 +1250,20 @@ describe("ADK Integration & Security Suite", () => {
       expect(sessionService).toBeInstanceOf(InMemorySessionService);
     });
 
-    it("registers no Google tools and tells the agent to require account connection when none are eligible", () => {
+    it.each(["gemini", "openrouter"])("registers no Google tools and tells the agent to require account connection when none are eligible (%s)", (provider) => {
+      vi.stubEnv("LLM_PROVIDER", provider);
+      vi.stubEnv("OPENROUTER_MODEL", "test-model");
       const { runner } = createRequestScopedRunner({
         user: dummyUser,
         conversation: dummyConversation,
         selectedAccount: "personal",
         connectedLabels: [],
+        message: "Search public news",
       });
+      vi.unstubAllEnvs();
       const agent = runner.agent as unknown as { instruction: string; tools: unknown[] };
 
-      expect(agent.tools).toEqual([]);
+      expect(agent.tools).toEqual([expect.objectContaining({ name: "web_search" })]);
       expect(agent.instruction).toContain("No Google accounts are currently connected");
       expect(agent.instruction).toContain("need to connect a Google account");
       expect(agent.instruction).not.toContain("selected the Personal");

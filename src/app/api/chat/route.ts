@@ -72,7 +72,7 @@ const ACTIVE_CONVERSATION_COOKIE = "active_conversation_id";
 
 function accountInstruction(account: string, connectedLabels?: string[]): string {
   if (connectedLabels && connectedLabels.length === 0) {
-    return "No Google accounts are connected for this user. Explain that they need to connect a Google account before Google data can be accessed.";
+    return "No Google accounts are connected for this user. Answer general questions and use public web search normally. Only for requests requiring Google data, explain that a Google account must be connected.";
   }
   if (account === "both") {
     if (!connectedLabels) {
@@ -606,60 +606,6 @@ async function handlePost(request: Request, requestId: string) {
         }
       })
       .filter((label): label is string => label !== null);
-
-    if (connectedLabels.length === 0) {
-      const output =
-        "No Google account is connected. Connect a Google account before I can access Gmail, Calendar, or Docs.";
-      let savedMessage;
-      try {
-        savedMessage = await appendMessage({
-          conversationId: conversation.id,
-          role: "assistant",
-          content: output,
-        });
-      } catch (error) {
-        return databaseErrorResponse(error, requestId);
-      }
-
-      if (isStreamingRequested) {
-        const stream = new ReadableStream({
-          start(controller) {
-            const encoder = new TextEncoder();
-            controller.enqueue(
-              encoder.encode(ssePayload({ type: "start", requestId })),
-            );
-            controller.enqueue(
-              encoder.encode(ssePayload({ type: "text_delta", text: output })),
-            );
-            controller.enqueue(
-              encoder.encode(
-                ssePayload({
-                  type: "final",
-                  messageId:
-                    savedMessage &&
-                    typeof savedMessage === "object" &&
-                    "id" in savedMessage
-                      ? savedMessage.id
-                      : randomUUID(),
-                }),
-              ),
-            );
-            controller.close();
-          },
-        });
-        return createSseResponse(stream, requestId, conversation.id);
-      }
-
-      const response = NextResponse.json({ output });
-      response.cookies.set(ACTIVE_CONVERSATION_COOKIE, conversation.id, {
-        httpOnly: true,
-        maxAge: 60 * 60 * 24 * 365,
-        sameSite: "lax",
-        secure: process.env.NODE_ENV === "production",
-        path: "/",
-      });
-      return response;
-    }
 
     let runner: ReturnType<typeof createRequestScopedRunner>["runner"];
     let sessionService: ReturnType<

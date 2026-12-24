@@ -64,6 +64,17 @@ function makeRequest(body: unknown, headers: Record<string, string> = {}) {
   });
 }
 
+function mockAssistant(text: string, partial = false) {
+  adkMocks.createRunner.mockReturnValueOnce({
+    runner: {
+      async *runAsync() {
+        yield createEvent({ partial, invocationId: "test", author: "personal_assistant", content: { role: "model", parts: [{ text }] } });
+      },
+    },
+    sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent: vi.fn() },
+  });
+}
+
 afterEach(() => {
   vi.clearAllMocks();
   vi.spyOn(console, "info").mockRestore();
@@ -609,6 +620,8 @@ describe("POST /api/chat", () => {
         .mockResolvedValueOnce(firstConversation as never)
         .mockResolvedValueOnce(secondConversation as never);
 
+      mockAssistant("First answer");
+      mockAssistant("Second answer");
       const firstResponse = await POST(makeRequest({
         message: "First conversation question",
         sessionId: firstConversation.sessionId,
@@ -646,28 +659,18 @@ describe("POST /api/chat", () => {
       );
     });
 
-    it("returns a deterministic connection instruction without invoking the model when no active account exists", async () => {
+    it.each(["Hello", "Search public news", "Check my email"])("runs without Google access for %s", async (message) => {
       vi.stubEnv("USE_ADK", "true");
-      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([
-        { label: "personal", status: "revoked" },
-      ] as never);
-
+      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "revoked" }] as never);
+      const output = message === "Check my email" ? "Connect a Google account." : "Assistant answer";
+      mockAssistant(output);
       const response = await POST(makeRequest({
-        message: "Check my email",
-        sessionId: "00000000-0000-4000-8000-000000000002",
-        account: "personal",
+        message, sessionId: "00000000-0000-4000-8000-000000000002", account: "personal",
       }));
-
       expect(response.status).toBe(200);
-      await expect(response.json()).resolves.toEqual({
-        output: "No Google account is connected. Connect a Google account before I can access Gmail, Calendar, or Docs.",
-      });
-      expect(adkMocks.createRunner).not.toHaveBeenCalled();
-      expect(conversationRepository.appendMessage).toHaveBeenNthCalledWith(2, {
-        conversationId: "00000000-0000-4000-8000-000000000001",
-        role: "assistant",
-        content: "No Google account is connected. Connect a Google account before I can access Gmail, Calendar, or Docs.",
-      });
+      await expect(response.json()).resolves.toEqual({ output });
+      expect(adkMocks.createRunner).toHaveBeenCalledWith(expect.objectContaining({ connectedLabels: [], message }));
+      expect(conversationRepository.appendMessage).toHaveBeenNthCalledWith(2, expect.objectContaining({ role: "assistant", content: output }));
     });
 
     it("normalizes mixed-case selected and connected labels before creating tools", async () => {
@@ -1528,23 +1531,20 @@ describe("POST /api/chat", () => {
       });
     });
 
-    it("streams connection instruction when no Google account is connected", async () => {
+    it.each(["Hello", "Search public news", "Check my email"])("streams without Google access for %s", async (message) => {
       vi.stubEnv("USE_ADK", "true");
-      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([] as never);
-
-      const response = await POST(
-        makeRequest(
-          { message: "Check email", sessionId: "00000000-0000-4000-8000-000000000002", account: "personal" },
-          { Accept: "text/event-stream" },
-        ),
-      );
-
-      const events = parseSseEvents(await response.text());
-      expect(events[1]).toMatchObject({
-        type: "text_delta",
-        text: "No Google account is connected. Connect a Google account before I can access Gmail, Calendar, or Docs.",
-      });
-      expect(events[2]).toMatchObject({ type: "final" });
+      vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([]);
+      const output = message === "Check my email" ? "Connect a Google account." : "Assistant answer";
+      mockAssistant(output, true);
+      const response = await POST(makeRequest(
+        { message, sessionId: "00000000-0000-4000-8000-000000000002", account: "personal" },
+        { Accept: "text/event-stream" },
+      ));
+      expect(parseSseEvents(await response.text())).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: "text_delta", text: output }),
+        expect.objectContaining({ type: "final" }),
+      ]));
+      expect(adkMocks.createRunner).toHaveBeenCalledWith(expect.objectContaining({ connectedLabels: [], message }));
     });
 
     it("streams sanitized GoogleApiError TIMEOUT event without reconnect prompt", async () => {
