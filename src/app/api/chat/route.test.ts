@@ -581,6 +581,8 @@ describe("POST /api/chat", () => {
         conversation: expect.objectContaining({ id: "00000000-0000-4000-8000-000000000001" }),
         selectedAccount: "personal",
         connectedLabels: ["personal"],
+        message: "List my emails",
+        signal: expect.any(AbortSignal),
         trustedTime: expect.objectContaining({ timezone: "America/Los_Angeles", referenceInstant: expect.any(String) }),
       });
       expect(fetchMock).not.toHaveBeenCalled();

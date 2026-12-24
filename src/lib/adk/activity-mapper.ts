@@ -16,6 +16,7 @@ export interface PendingApprovalPreview {
 }
 
 export function mapToolToActivityLabel(toolName: string): MappedActivity {
+  if (toolName === "web_search") return { label: "Searching the web", category: "general" };
   const normalized = toolName.toLowerCase();
 
   if (normalized.endsWith("_gmail_search")) {

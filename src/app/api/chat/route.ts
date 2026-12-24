@@ -671,6 +671,8 @@ async function handlePost(request: Request, requestId: string) {
         conversation,
         selectedAccount: body.account,
         connectedLabels,
+        message: body.message,
+        signal: request.signal,
         trustedTime,
       }));
     } catch {
