@@ -847,14 +847,3 @@ export async function verifyGoogleCapability(token: string, userId: string, labe
     throw new GoogleAuthorizationError(writes.has(operation) ? "CONFIRMATION_REQUIRED" : "INVALID_REQUEST");
   }
 }
-export async function verifyAnyGoogleCapability(token: string, operation: GoogleOperation, input?: unknown): Promise<{ userId: string; label: GoogleAccountLabel; accountId: string }> {
-  try {
-    const { payload } = await jwtVerify(token, capabilityKey(), { issuer: CAPABILITY_ISSUER });
-    const label = payload.label;
-    if (typeof payload.sub !== "string" || typeof label !== "string" || !label || !Array.isArray(payload.operations) || !payload.operations.includes(operation)) throw new Error();
-    if (writes.has(operation) && (typeof input !== "object" || input === null)) throw new Error();
-    await verifyGoogleCapability(token, payload.sub, label, operation, input);
-    if (typeof payload.accountId !== "string") throw new Error();
-    return { userId: payload.sub, label, accountId: payload.accountId };
-  } catch (error) { if (error instanceof GoogleAuthorizationError) throw error; throw new GoogleAuthorizationError("INVALID_REQUEST"); }
-}

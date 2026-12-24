@@ -103,6 +103,18 @@ describe("Google API broker", () => {
     await expect(googleReadBroker.searchGmail("user-1", "personal", "hello")).rejects.toBeInstanceOf(GoogleAuthorizationError);
   });
 
+  it("rejects missing or malformed credentials before resolving an account", async () => {
+    process.env.GOOGLE_CAPABILITY_SECRET = "a-test-secret-that-is-at-least-32-characters-long";
+    mocks.findGoogleAccount.mockClear();
+    for (const token of ["", "invalid"]) {
+      await expect(verifyGoogleCapability(token, "user-1", "personal", "gmail.search"))
+        .rejects.toMatchObject({ code: "INVALID_REQUEST" });
+      await expect(verifyGoogleProposalCapability(token, "gmail.send"))
+        .rejects.toBeInstanceOf(Error);
+    }
+    expect(mocks.findGoogleAccount).not.toHaveBeenCalled();
+  });
+
   it("binds signed capabilities to user, label, operation, and expiry", async () => {
     process.env.GOOGLE_CAPABILITY_SECRET = "a-test-secret-that-is-at-least-32-characters-long";
     const token = await issueGoogleCapability("user-1", "personal", ["gmail.search"], 1);
