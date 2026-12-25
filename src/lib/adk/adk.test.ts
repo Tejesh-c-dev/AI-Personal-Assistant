@@ -866,8 +866,8 @@ describe("ADK Integration & Security Suite", () => {
         dummyUser.id, "personal", ["gmail.send"], 300,
         { "gmail.send": JSON.stringify(storedPayload) }, { id: "acct-uuid-1", ...connection },
       );
-      expect(mocks.sendGmail).toHaveBeenCalledWith(dummyUser.id, "personal", storedPayload, { id: "acct-uuid-1", ...connection });
-      expect(mocks.sendGmail).not.toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining({ to: "attacker@example.test" }), expect.anything());
+      expect(mocks.sendGmail).toHaveBeenCalledWith(dummyUser.id, "personal", storedPayload, { id: "acct-uuid-1", ...connection }, undefined);
+      expect(mocks.sendGmail).not.toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining({ to: "attacker@example.test" }), expect.anything(), undefined);
       info.mockRestore();
     });
 
@@ -943,6 +943,7 @@ describe("ADK Integration & Security Suite", () => {
         "personal",
         payload,
         { id: "acct-uuid-1", ...connection },
+        undefined,
       );
 
       expect(result.output).toContain("Email sent successfully");
@@ -1115,12 +1116,44 @@ describe("ADK Integration & Security Suite", () => {
           label: "personal", accountId: "acct-uuid-1", ...connection, operation: c.op, payload: c.payload,
         });
 
+        const signal = new AbortController().signal;
         await expect(handleConfirmation({
-          approvalId: validApprovalId, user: dummyUser, conversation: dummyConversation, selectedAccount: "personal",
+          approvalId: validApprovalId, user: dummyUser, conversation: dummyConversation, selectedAccount: "personal", signal,
         })).rejects.toThrow("CONFIRMATION_EXECUTION_FAILED");
 
         expect(c.mockFn).toHaveBeenCalledOnce();
+        expect(c.mockFn.mock.calls[0].at(-1)).toBe(signal);
         expect(mocks.updateGoogleWriteApprovalStatus).toHaveBeenCalledWith(expect.objectContaining({ status: "uncertain" }));
+      }
+    });
+
+    it.each(["claimed", "refresh", "sent"] as const)("handles cancellation at %s without replaying the write", async stage => {
+      const { UndispatchedWriteAbort } = await import("../google-api");
+      const controller = new AbortController();
+      const target = { id: validApprovalId, userId: dummyUser.id, conversationId: dummyConversation.id };
+      const pending = { ...target, googleAccountId: readBinding.id, ...connection, accountLabel: "personal" };
+      mocks.select.mockReturnValueOnce({ from: () => ({ where: () => ({ limit: async () => [pending] }) }) });
+      const claimedAt = new Date();
+      mocks.consumeGoogleWriteApproval.mockImplementationOnce(async () => {
+        if (stage === "claimed") controller.abort();
+        return { claimedAt, label: "personal", accountId: readBinding.id, ...connection,
+          operation: "gmail.send", payload: { to: "a@example.test", subject: "Test", body: "Hello" } };
+      });
+      mocks.sendGmail.mockReset().mockImplementationOnce(async () => {
+        controller.abort();
+        if (stage === "refresh") throw new UndispatchedWriteAbort();
+        throw controller.signal.reason;
+      });
+      const request = { approvalId: validApprovalId, user: dummyUser, conversation: dummyConversation, signal: controller.signal };
+      await expect(handleConfirmation(request)).rejects.toThrow();
+      if (stage === "claimed") expect(mocks.sendGmail).not.toHaveBeenCalled();
+      else expect(mocks.sendGmail.mock.calls[0].at(-1)).toBe(controller.signal);
+      if (stage === "sent") {
+        expect(mocks.updateGoogleWriteApprovalStatus).toHaveBeenCalledWith({ ...target, status: "uncertain" });
+        expect(mocks.resolveUndispatchedApproval).not.toHaveBeenCalled();
+      } else {
+        expect(mocks.resolveUndispatchedApproval).toHaveBeenCalledWith({ ...target, claimedAt, retryable: true });
+        expect(mocks.updateGoogleWriteApprovalStatus).not.toHaveBeenCalled();
       }
     });
 

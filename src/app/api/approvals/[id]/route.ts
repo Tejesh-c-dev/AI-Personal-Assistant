@@ -60,7 +60,7 @@ export async function POST(request: Request, context: RouteContext) {
       return NextResponse.json({ status: "rejected" });
     }
 
-    const result = await handleConfirmation({ approvalId, user, conversation });
+    const result = await handleConfirmation({ approvalId, user, conversation, signal: request.signal });
     const approval = (await listGoogleWriteApprovals({ userId: user.id, conversationId })).find((item) => item.approvalId === approvalId);
     return NextResponse.json({ status: approval?.status ?? "approved", result: result.output });
   } catch (error) {

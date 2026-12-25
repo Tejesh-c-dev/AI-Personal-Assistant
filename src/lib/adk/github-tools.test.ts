@@ -15,6 +15,25 @@ afterEach(() => {
 const token = "github_pat_" + "x".repeat(70);
 const toolContext = { abortSignal: new AbortController().signal } as Context;
 
+it.each([
+  ["Search GitHub for sample", 0, { query: "sample from-history" }],
+  ["Read my GitHub notifications", 0, { query: "from-history" }],
+  ["Find GitHub repositories matching sample", 0, { query: "sample private-email" }],
+  ["Search GitHub repos for user:octocat", 0, { query: "octocat" }],
+  ["Find GitHub repositories matching sample", 1, { owner: "test", repo: "sample", number: 1 }],
+  ["Summarize GitHub issue test/sample#1", 0, { query: "private-email" }],
+  ["Summarize GitHub issue test/sample#1", 1, { owner: "test", repo: "sample", number: 2 }],
+  ["Look up https://github.com/test/sample/issues/1", 2, { owner: "test", repo: "sample", number: 1 }],
+  ["Read GitHub PR test/sample#1", 2, { owner: "other", repo: "sample", number: 1 }],
+] as const)("rejects unrequested GitHub arguments before token access for %s", async (message, index, args) => {
+  const fetcher = vi.fn();
+  vi.stubGlobal("fetch", fetcher);
+  const lookup = buildGitHubTools("a", message)[index];
+  expect(await lookup.runAsync({ toolContext, args })).toMatchObject({ retryable: false });
+  expect(readGitHubToken).not.toHaveBeenCalled();
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
 it("uses real ADK discovery and dispatches only fixed GitHub reads", async () => {
   vi.mocked(readGitHubToken).mockResolvedValue(token);
   const calls: unknown[] = [];
@@ -40,7 +59,12 @@ it("uses real ADK discovery and dispatches only fixed GitHub reads", async () =>
       ? new Response("data: " + await result.text() + "\n\n", { headers: { "Content-Type": "text/event-stream" } })
       : result;
   });
-  const tools = buildGitHubTools("a");
+  const commands = [
+    "Find GitHub repositories matching sample",
+    "Summarize GitHub issue test/sample#1",
+    "Look up https://github.com/test/sample/pull/1",
+  ];
+  const tools = commands.map((command, index) => buildGitHubTools("a", command)[index]);
   expect(tools.map(tool => tool.name)).toEqual(names.map(name => "github_" + name));
   for (const tool of tools) {
     const result = await tool.runAsync({
@@ -82,7 +106,7 @@ it.each(["initialize", "tools/list", "tools/call"])("cancels GitHub %s with the 
     });
   });
   const controller = new AbortController();
-  const pending = buildGitHubTools("a")[0].runAsync({
+  const pending = buildGitHubTools("a", "Search GitHub repos for sample")[0].runAsync({
     toolContext: { abortSignal: controller.signal } as Context, args: { query: "sample" },
   });
   const signal = await started.promise;
@@ -97,7 +121,7 @@ it("keeps malformed provider bodies out of transport diagnostics", async () => {
   vi.stubGlobal("fetch", async () => new Response("private_payload " + token, {
     headers: { "Content-Type": "application/json" },
   }));
-  const result = await buildGitHubTools("a")[0].runAsync({ toolContext, args: { query: "sample" } });
+  const result = await buildGitHubTools("a", "Search GitHub repos for sample")[0].runAsync({ toolContext, args: { query: "sample" } });
   expect(result).toMatchObject({ retryable: false });
   expect(JSON.stringify([log.mock.calls, result])).not.toMatch(/private_payload|github_pat_/);
 });
@@ -107,9 +131,9 @@ it("contains missing credentials and provider failures", async () => {
   vi.stubGlobal("fetch", fetcher);
   vi.mocked(readGitHubToken).mockResolvedValueOnce(null).mockResolvedValueOnce(token);
   const request = { toolContext, args: { query: "sample" } };
-  expect(await buildGitHubTools("b")[0].runAsync(request)).toMatchObject({ retryable: false });
+  expect(await buildGitHubTools("b", "Search GitHub repos for sample")[0].runAsync(request)).toMatchObject({ retryable: false });
   expect(fetcher).not.toHaveBeenCalled();
-  const result = await buildGitHubTools("a")[0].runAsync(request);
+  const result = await buildGitHubTools("a", "Search GitHub repos for sample")[0].runAsync(request);
   expect(result).toMatchObject({ retryable: false });
   expect(JSON.stringify(result)).not.toContain(token);
 });

@@ -10,6 +10,7 @@ import {
   GoogleApiError,
   GoogleAuthorizationError,
   GoogleInputValidationError,
+  UndispatchedWriteAbort,
   issueGoogleCapability,
   verifyGoogleCapability,
   type GoogleOperation,
@@ -66,6 +67,7 @@ interface ConfirmationParams {
   user: User;
   conversation: Conversation;
   selectedAccount?: string;
+  signal?: AbortSignal;
 }
 
 type ApprovalStatus = "pending" | "approved" | "failed" | "uncertain" | "rejected";
@@ -103,7 +105,8 @@ async function executeConfirmation(
   params: ConfirmationParams,
   setApprovalStatus: (status: ApprovalStatus) => void,
 ): Promise<ConfirmationHandlerResult> {
-  const { approvalId, user, conversation, selectedAccount } = params;
+  const { approvalId, user, conversation, selectedAccount, signal } = params;
+  signal?.throwIfAborted();
 
   // 1. Look up the pending approval without consuming it
   const db = getDatabase();
@@ -158,6 +161,7 @@ async function executeConfirmation(
   if (account.status !== "active") throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
 
   // 5. Atomically consume the approval
+  signal?.throwIfAborted();
   const consumed = await consumeGoogleWriteApproval(target);
   // A reconnect may have won the race after the first account check.
   if (!consumed) return rejectIfReconnected();
@@ -166,6 +170,7 @@ async function executeConfirmation(
   const operation = consumed.operation;
   let executionStarted = false;
   try {
+    signal?.throwIfAborted();
     // The capability is bound to the exact payload consumed from storage.
     const capability = await issueGoogleCapability(
       user.id,
@@ -178,6 +183,7 @@ async function executeConfirmation(
     await verifyGoogleCapability(capability, user.id, consumed.label, operation, consumed.payload);
 
     // Invoke the broker with the exact stored payload. Once invoked, failures may be ambiguous.
+    signal?.throwIfAborted();
     executionStarted = true;
     let rawResult: unknown;
     switch (operation) {
@@ -192,6 +198,7 @@ async function executeConfirmation(
             body: String(input.body ?? ""),
           },
           binding,
+          signal,
         );
         break;
       }
@@ -204,6 +211,7 @@ async function executeConfirmation(
           (input.event ?? {}) as Record<string, unknown>,
           input.calendarId ? String(input.calendarId) : "primary",
           binding,
+          signal,
         );
         break;
       }
@@ -215,6 +223,7 @@ async function executeConfirmation(
           consumed.label,
           String(input.title ?? "Untitled Document"),
           binding,
+          signal,
         );
         break;
       }
@@ -227,6 +236,7 @@ async function executeConfirmation(
           String(input.documentId ?? ""),
           String(input.text ?? ""),
           binding,
+          signal,
         );
         break;
       }
@@ -249,10 +259,11 @@ async function executeConfirmation(
     // Broker entry precedes OAuth refresh and the final connection check. Only
     // known pre-dispatch failures may release a claim for manual confirmation.
     const tokenFailure = error instanceof GoogleApiError && error.operation === "oauth.token" && !error.mayHaveExecuted;
-    if (!executionStarted || tokenFailure || error instanceof GoogleAuthorizationError) {
+    const cancelledBeforeDispatch = error instanceof UndispatchedWriteAbort;
+    if (!executionStarted || cancelledBeforeDispatch || tokenFailure || error instanceof GoogleAuthorizationError) {
       const retryable = error instanceof GoogleApiError ? error.retryable && !error.mayHaveExecuted
         : error instanceof GoogleAuthorizationError ? error.code === "RECONNECT_REQUIRED"
-        : !executionStarted;
+        : cancelledBeforeDispatch || !executionStarted;
       const status = await resolveUndispatchedApproval({ ...target, claimedAt: consumed.claimedAt, retryable });
       if (status === "rejected") {
         setApprovalStatus(status);

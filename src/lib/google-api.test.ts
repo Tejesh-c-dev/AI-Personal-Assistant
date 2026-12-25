@@ -872,6 +872,23 @@ describe("Google API broker", () => {
       }
     });
 
+    it("prevents a Google write cancelled while waiting for OAuth refresh", async () => {
+      const { UndispatchedWriteAbort } = await import("./google-api");
+      setAccountFixture(account({ id: "cancel-write-refresh" }));
+      const caller = new AbortController();
+      const refresh = Promise.withResolvers<Response>();
+      mocks.fetch.mockReturnValueOnce(refresh.promise);
+      const write = googleBroker.createDocument("user-1", "personal", "Title", binding, caller.signal);
+      try {
+        await vi.waitFor(() => expect(mocks.fetch).toHaveBeenCalledOnce());
+        caller.abort();
+        await expect(write).rejects.toBeInstanceOf(UndispatchedWriteAbort);
+      } finally {
+        refresh.resolve(tokenOk());
+      }
+      expect(mocks.fetch).toHaveBeenCalledOnce();
+    });
+
     it("propagates caller cancellation signals to fetch and cleans up abort listeners", async () => {
       setAccountFixture(account({ id: "account-cancel-signal" }));
       const caller = new AbortController();

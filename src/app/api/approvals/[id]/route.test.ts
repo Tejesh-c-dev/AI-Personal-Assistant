@@ -38,7 +38,7 @@ describe("approval action API", () => {
     const response = await post("confirm");
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ status: "approved", result: "Email sent." });
-    expect(mocks.handleConfirmation).toHaveBeenCalledWith({ approvalId, user, conversation });
+    expect(mocks.handleConfirmation).toHaveBeenCalledWith({ approvalId, user, conversation, signal: expect.any(AbortSignal) });
   });
 
   it("retires a stale card and asks for a new proposal", async () => {

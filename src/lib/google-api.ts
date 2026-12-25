@@ -419,8 +419,16 @@ async function apiRequest<T>(userId: string, label: GoogleAccountLabel, operatio
   }
 }
 
+// Only raise this before fetch starts. An abort during a write may have executed.
+export class UndispatchedWriteAbort extends DOMException {
+  constructor() {
+    super("Write cancelled before dispatch.", "AbortError");
+  }
+}
+
 async function apiRequestWithRetries<T>(userId: string, label: GoogleAccountLabel, operation: GoogleOperation, url: string, method: string, body: unknown, expectedBinding: GoogleAccountBinding, callerSignal?: AbortSignal): Promise<T> {
   if (callerSignal?.aborted) {
+    if (writes.has(operation)) throw new UndispatchedWriteAbort();
     throw toAbortError(callerSignal, undefined);
   }
   if (!expectedBinding?.id || !expectedBinding.identityId || !expectedBinding.connectionId) {
@@ -432,9 +440,12 @@ async function apiRequestWithRetries<T>(userId: string, label: GoogleAccountLabe
   if (!account.grantedScopes.includes(scopes[operation]))
     throw new GoogleAuthorizationError("SCOPE_REQUIRED");
   const binding = { id: account.id, identityId: account.identityId, connectionId: account.connectionId };
-  let token = await accessToken(userId, label, binding, callerSignal);
-
   const isWrite = writes.has(operation);
+  let token = await accessToken(userId, label, binding, callerSignal).catch(error => {
+    if (isWrite && callerSignal?.aborted) throw new UndispatchedWriteAbort();
+    throw error;
+  });
+
   const isIdempotentRead = !isWrite && (
     operation === "gmail.search" || operation === "gmail.get" ||
     operation === "calendar.list" || operation === "calendar.get" ||
@@ -452,6 +463,7 @@ async function apiRequestWithRetries<T>(userId: string, label: GoogleAccountLabe
 
   while (true) {
     if (callerSignal?.aborted) {
+      if (isWrite) throw new UndispatchedWriteAbort();
       throw toAbortError(callerSignal, undefined);
     }
     // Revalidate immediately before dispatch, including after a refresh or retry delay.
@@ -460,6 +472,7 @@ async function apiRequestWithRetries<T>(userId: string, label: GoogleAccountLabe
       throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
     }
     if (!current.grantedScopes.includes(scopes[operation])) throw new GoogleAuthorizationError("SCOPE_REQUIRED");
+    if (isWrite && callerSignal?.aborted) throw new UndispatchedWriteAbort();
     attempt++;
     const timeoutHandle = createTimeoutSignal(timeoutMs, callerSignal);
     try {

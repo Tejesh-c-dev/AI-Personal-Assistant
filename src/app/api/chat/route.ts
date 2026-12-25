@@ -458,6 +458,7 @@ async function handlePost(request: Request, requestId: string) {
 
             deadline.signal.throwIfAborted();
             const result = await handleConfirmation({
+              signal: deadline.signal,
               approvalId: confirmationId,
               user: authenticatedUser,
               conversation,
@@ -527,6 +528,7 @@ async function handlePost(request: Request, requestId: string) {
 
       deadline.signal.throwIfAborted();
       const result = await handleConfirmation({
+        signal: deadline.signal,
         approvalId: confirmationId,
         user: authenticatedUser,
         conversation,

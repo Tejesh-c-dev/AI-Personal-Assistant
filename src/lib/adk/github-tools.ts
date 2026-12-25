@@ -21,15 +21,37 @@ const lookup: Schema = {
   required: ["owner", "repo", "number"],
 };
 
-function argumentsFor(operation: Operation, input: unknown) {
+// Only the current user's command can supply outbound arguments. Model output,
+// hydrated history and other tools cannot add terms or switch targets.
+function requestedLookup(message: string) {
+  const command = message.trim().replace(/^please\s+/i, "");
+  const search = /^(?:find|search(?: for)?|look up) github (?:for |(?:repositories|repos)(?: matching| for)? )([^\r\n]{1,256})$/i.exec(command);
+  if (search) return { operation: "search_repositories", query: search[1].trim() } as const;
+
+  const target = command.replace(/^(?:summarize|read|show|look up|get|review) /i, "");
+  const url = /^https:\/\/github\.com\/([\w-]+)\/([\w.-]+)\/(issues|pull)\/(\d+)\/?[.?!]?$/i.exec(target);
+  const named = /^github (issue|pull request|pr) ([\w-]+)\/([\w.-]+)\s*#(\d+)[.?!]?$/i.exec(target);
+  if (!url && !named) return;
+  const kind = url?.[3] ?? named?.[1];
+  return {
+    operation: /^issues?$/i.test(kind ?? "") ? "issue_read" : "pull_request_read",
+    owner: url?.[1] ?? named?.[2],
+    repo: url?.[2] ?? named?.[3],
+    number: Number(url?.[4] ?? named?.[4]),
+  } as const;
+}
+
+function argumentsFor(operation: Operation, input: unknown, request: ReturnType<typeof requestedLookup>) {
+  if (!request || operation !== request.operation) return;
   if (!input || typeof input !== "object") return;
   const { query, owner, repo, number } = input as Record<string, unknown>;
-  if (operation === "search_repositories") {
-    if (typeof query === "string" && query.trim() && query.length <= 256) {
-      return { query: query.trim(), perPage: 5, minimal_output: true };
+  if (request.operation === "search_repositories") {
+    if (typeof query === "string" && request.query && query.trim() === request.query) {
+      return { query: request.query, perPage: 5, minimal_output: true };
     }
     return;
   }
+  if (owner !== request.owner || repo !== request.repo || number !== request.number) return;
   if (typeof owner !== "string" || !/^[a-zA-Z0-9-]{1,100}$/.test(owner) ||
       typeof repo !== "string" || !/^[a-zA-Z0-9_.-]{1,100}$/.test(repo) ||
       typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) return;
@@ -107,7 +129,8 @@ function safeResult(result: unknown, token: string) {
   return { source: "GitHub", text: text.slice(0, 8000), truncated: text.length > 8000 };
 }
 
-export function buildGitHubTools(userId: string, client?: AbortSignal) {
+export function buildGitHubTools(userId: string, message: string, client?: AbortSignal) {
+  const request = requestedLookup(message);
   return operations.map(operation => new FunctionTool({
     name: "github_" + operation,
     description: operation === "search_repositories"
@@ -117,8 +140,8 @@ export function buildGitHubTools(userId: string, client?: AbortSignal) {
       ? { type: Type.OBJECT, properties: { query: { type: Type.STRING } }, required: ["query"] } as Schema
       : lookup,
     execute: async (input, context) => {
-      const args = argumentsFor(operation, input);
-      if (!context || !args) return { error: "Invalid GitHub lookup.", retryable: false };
+      const args = argumentsFor(operation, input, request);
+      if (!context || !args) return { error: "Ask for a standalone GitHub lookup with an explicit repository search, issue or pull request.", retryable: false };
       const signals = [AbortSignal.timeout(12_000)];
       if (context.abortSignal) signals.push(context.abortSignal);
       if (client) signals.push(client);

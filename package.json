@@ -11,7 +11,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "vitest run --exclude scripts/production-migration.test.mjs && node --test \"scripts/production-migration.test.*\"",
+    "test": "vitest run --exclude scripts/production-migration.test.mjs && node --test scripts/production-migration.test.mjs",
     "smoke:openrouter": "node --conditions=react-server --import tsx scripts/smoke-openrouter.ts",
     "eval:google-routing": "node --conditions=react-server --import tsx scripts/eval-google-routing.ts",
     "db:generate": "drizzle-kit generate",

@@ -295,11 +295,27 @@ describe("POST /api/chat", () => {
       const json = await response.json();
       expect(json).toEqual({ output: "✓ Email sent successfully via your 'personal' account." });
       expect(adkMocks.handleConfirmation).toHaveBeenCalledWith({
+        signal: expect.any(AbortSignal),
         approvalId: "11111111-2222-4333-8444-555555555555",
         user: expect.objectContaining({ id: "user-1" }),
         conversation: expect.objectContaining({ id: "00000000-0000-4000-8000-000000000001" }),
         selectedAccount: "personal",
       });
+    });
+
+    it.each([true, false])("aborts an in-progress confirmation at the chat deadline (stream=%s)", async stream => {
+      vi.stubEnv("CHAT_TIMEOUT_MS", "5");
+      adkMocks.handleConfirmation.mockImplementationOnce(({ signal }) => new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      }));
+      const response = await POST(makeRequest({
+        message: "CONFIRM 11111111-2222-4333-8444-555555555555",
+        sessionId: "00000000-0000-4000-8000-000000000002",
+        account: "personal",
+      }, stream ? { Accept: "text/event-stream" } : {}));
+      if (stream) expect(await response.text()).toContain("timed out");
+      else expect(response.status).toBe(504);
+      expect(adkMocks.handleConfirmation.mock.calls[0][0].signal.aborted).toBe(true);
     });
 
     it("keeps textual confirmation deterministic without a model call", async () => {
