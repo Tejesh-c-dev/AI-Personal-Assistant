@@ -20,6 +20,21 @@ describe("chat API helpers", () => {
     vi.unstubAllGlobals();
   });
 
+  it("keeps a recovered approval actionable without retrying the request", async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(Response.json({ status: "pending", retryable: true, error: "Confirm again." }, { status: 502 }))
+      .mockResolvedValueOnce(Response.json({ status: "pending" }, { status: 502 }));
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      await expect(actOnApproval("approval", "conversation", "confirm"))
+        .resolves.toMatchObject({ status: "pending", error: "Confirm again." });
+      expect(fetcher).toHaveBeenCalledOnce();
+      await expect(actOnApproval("approval", "conversation", "confirm")).rejects.toThrow("could not be verified");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("maps the selected account and preserves the conversation session", () => {
     expect(createChatRequest("  Check my emails  ", "conversation-uuid", "Personal")).toEqual({
       message: "Check my emails",
@@ -55,7 +70,7 @@ describe("chat API helpers", () => {
     expect(parseAssistantResponse("  Hello there. ")).toBe("Hello there.");
   });
 
-  it("extracts the first non-empty output from the n8n response array", () => {
+  it("extracts the first non-empty output from a response array", () => {
     expect(
       parseAssistantResponse([
         { output: "  " },
@@ -76,11 +91,11 @@ describe("chat API helpers", () => {
 
   it("surfaces known API errors without displaying raw JSON", async () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(JSON.stringify({ error: "The n8n webhook is not configured." }), { status: 503 }),
+      new Response(JSON.stringify({ error: "The assistant is temporarily unavailable." }), { status: 503 }),
     );
 
     await expect(sendChatMessage("Hello", "conversation-uuid", "Personal", fetcher))
-      .rejects.toThrow("The n8n webhook is not configured.");
+      .rejects.toThrow("The assistant is temporarily unavailable.");
     expect(() => parseAssistantResponse({ unexpected: { raw: "data" } }))
       .toThrow("The assistant returned an unsupported response.");
   });

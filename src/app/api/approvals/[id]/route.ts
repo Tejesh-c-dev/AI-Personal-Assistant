@@ -5,6 +5,7 @@ import { getCurrentUser } from "../../../../lib/auth";
 import { getConversation, isUuid } from "../../../../lib/conversations";
 import { handleConfirmation } from "../../../../lib/adk/confirmation-handler";
 import { listGoogleWriteApprovals, rejectGoogleWriteApproval } from "../../../../lib/google-write-approvals";
+import { ApprovalInvalidatedError, GoogleInputValidationError } from "../../../../lib/google-api";
 
 type RouteContext = { params: Promise<{ id: string }> };
 
@@ -59,13 +60,23 @@ export async function POST(request: Request, context: RouteContext) {
       return NextResponse.json({ status: "rejected" });
     }
 
-    const result = await handleConfirmation({ approvalId, user, conversation });
+    const result = await handleConfirmation({ approvalId, user, conversation, signal: request.signal });
     const approval = (await listGoogleWriteApprovals({ userId: user.id, conversationId })).find((item) => item.approvalId === approvalId);
     return NextResponse.json({ status: approval?.status ?? "approved", result: result.output });
   } catch (error) {
+    if (error instanceof ApprovalInvalidatedError) {
+      return NextResponse.json({ status: "rejected", error: error.message }, { status: 409 });
+    }
+    if (error instanceof GoogleInputValidationError) {
+      return NextResponse.json({ status: "failed", error: error.message, code: error.code }, { status: 400 });
+    }
     if (error instanceof Error && error.message === "CONFIRMATION_EXECUTION_FAILED") {
       const approval = (await listGoogleWriteApprovals({ userId: user.id, conversationId })).find((item) => item.approvalId === approvalId);
-      return NextResponse.json({ status: approval?.status ?? "uncertain", error: "The operation could not be verified. Check the Google account before trying again." }, { status: 502 });
+      const status = approval?.status ?? "uncertain";
+      const message = status === "failed"
+        ? "The Google operation was rejected and did not execute."
+        : "The operation could not be verified. Check the Google account before trying again.";
+      return NextResponse.json({ status, error: message }, { status: 502 });
     }
     if (error instanceof Error && (error.message.startsWith("This approval") || error.message.startsWith("Account mismatch") || error.message.startsWith("Write confirmations"))) {
       const approval = (await listGoogleWriteApprovals({ userId: user.id, conversationId })).find((item) => item.approvalId === approvalId);
@@ -76,6 +87,7 @@ export async function POST(request: Request, context: RouteContext) {
       if (approval) {
         return NextResponse.json({
           status: approval.status,
+          retryable: approval.status === "pending",
           error: approval.status === "pending"
             ? "The approval could not be completed. Check the account and try again."
             : "The approval status has changed. Do not retry this operation.",

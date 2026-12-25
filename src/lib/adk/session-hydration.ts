@@ -2,9 +2,66 @@ import "server-only";
 
 import { createEvent, isFinalResponse, type Event, type InMemorySessionService, type Session } from "@google/adk";
 import type { Message } from "../db/schema";
+import {
+  capHistoryMessageContent,
+  MAX_HISTORY_CHARS,
+  MAX_HISTORY_MESSAGES,
+} from "./history-limits";
 
 export const APP_NAME = "ai-personal-assistant";
-export const MAX_HISTORY_MESSAGES = 20; // up to 10 back-and-forth pairs
+export { MAX_HISTORY_CHARS, MAX_HISTORY_MESSAGES } from "./history-limits";
+
+type MessageTurn = Message[];
+
+function groupConversationTurns(messages: Message[]): MessageTurn[] {
+  const turns: MessageTurn[] = [];
+  let pendingTurn: MessageTurn = [];
+
+  for (const message of messages) {
+    if (message.role === "user") {
+      if (pendingTurn.length > 0) {
+        turns.push(pendingTurn);
+      }
+      pendingTurn = [message];
+    } else if (pendingTurn.length > 0) {
+      pendingTurn.push(message);
+      turns.push(pendingTurn);
+      pendingTurn = [];
+    }
+  }
+
+  if (pendingTurn.length > 0) {
+    turns.push(pendingTurn);
+  }
+
+  return turns;
+}
+
+function selectRecentHistory(priorMessages: Message[]): Message[] {
+  const boundedMessages = priorMessages
+    .slice(-MAX_HISTORY_MESSAGES)
+    .map((message) => ({
+      ...message,
+      content: capHistoryMessageContent(message.content),
+    }));
+  const turns = groupConversationTurns(boundedMessages);
+  const selectedTurns: MessageTurn[] = [];
+  let selectedChars = 0;
+
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const turn = turns[i];
+    const turnChars = turn.reduce((total, message) => total + message.content.length, 0);
+
+    if (selectedChars + turnChars > MAX_HISTORY_CHARS) {
+      break;
+    }
+
+    selectedTurns.unshift(turn);
+    selectedChars += turnChars;
+  }
+
+  return selectedTurns.flat();
+}
 
 /**
  * Hydrates an in-memory ADK session with existing conversation history from PostgreSQL.
@@ -25,7 +82,7 @@ export async function hydrateSession(
     sessionId: conversationId,
   });
 
-  const bounded = priorMessages.slice(-MAX_HISTORY_MESSAGES);
+  const bounded = selectRecentHistory(priorMessages);
 
   for (let i = 0; i < bounded.length; i++) {
     const msg = bounded[i];

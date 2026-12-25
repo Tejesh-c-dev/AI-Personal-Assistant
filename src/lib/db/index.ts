@@ -15,7 +15,7 @@ export class DatabaseUnavailableError extends Error {
   }
 }
 
-const localPools = new Map<string, Pool>();
+const pools = new Map<string, Pool>();
 
 function isLoopbackDatabaseUrl(value: string): boolean {
   let hostname: string;
@@ -31,20 +31,23 @@ function isLoopbackDatabaseUrl(value: string): boolean {
   return isIP(hostname) === 4 && hostname.startsWith("127.");
 }
 
-export function getDatabase() {
+// Neon HTTP cannot pause a transaction for an application-side pre-commit check.
+export function getTransactionalDatabase() {
   const databaseUrl = process.env.DATABASE_URL;
   if (!databaseUrl) {
     throw new DatabaseUnavailableError();
   }
-
-  if (isLoopbackDatabaseUrl(databaseUrl)) {
-    let pool = localPools.get(databaseUrl);
-    if (!pool) {
-      pool = new Pool({ connectionString: databaseUrl });
-      localPools.set(databaseUrl, pool);
-    }
-    return drizzleNode(pool, { schema });
+  let pool = pools.get(databaseUrl);
+  if (!pool) {
+    pool = new Pool({ connectionString: databaseUrl });
+    pools.set(databaseUrl, pool);
   }
+  return drizzleNode(pool, { schema });
+}
 
+export function getDatabase() {
+  const databaseUrl = process.env.DATABASE_URL;
+  if (!databaseUrl) throw new DatabaseUnavailableError();
+  if (isLoopbackDatabaseUrl(databaseUrl)) return getTransactionalDatabase();
   return drizzle({ client: neon(databaseUrl), schema });
 }

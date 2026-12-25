@@ -16,6 +16,10 @@ export interface PendingApprovalPreview {
 }
 
 export function mapToolToActivityLabel(toolName: string): MappedActivity {
+  if (["github_search_repositories", "github_issue_read", "github_pull_request_read"].includes(toolName)) {
+    return { label: "Looking up GitHub", category: "general" };
+  }
+  if (toolName === "web_search") return { label: "Searching the web", category: "general" };
   const normalized = toolName.toLowerCase();
 
   if (normalized.endsWith("_gmail_search")) {
@@ -29,6 +33,9 @@ export function mapToolToActivityLabel(toolName: string): MappedActivity {
   }
   if (normalized.endsWith("_calendar_get")) {
     return { label: "Retrieving Calendar event", category: "calendar" };
+  }
+  if (normalized.endsWith("_docs_search")) {
+    return { label: "Searching Google Docs", category: "docs" };
   }
   if (normalized.endsWith("_docs_get")) {
     return { label: "Reading Google Doc", category: "docs" };

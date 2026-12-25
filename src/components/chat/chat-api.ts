@@ -127,7 +127,8 @@ export async function actOnApproval(approvalId: string, conversationId: string, 
   });
   const payload = await response.json().catch(() => null) as Record<string, unknown> | null;
   if (!payload || typeof payload.status !== "string") throw new ChatApiError("The approval status could not be verified.");
-  if (response.status >= 500 && payload.status !== "failed" && payload.status !== "uncertain") {
+  const canConfirmAgain = payload.status === "pending" && payload.retryable === true;
+  if (response.status >= 500 && !canConfirmAgain && payload.status !== "failed" && payload.status !== "uncertain") {
     throw new ChatApiError("The approval status could not be verified.");
   }
   return {

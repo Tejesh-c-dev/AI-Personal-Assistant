@@ -23,7 +23,8 @@ vi.mock("jose", () => ({
   jwtVerify: vi.fn().mockResolvedValue({ payload: { nonce: "nonce", sub: "google-subject", email: "person@example.com", email_verified: true } }),
 }));
 
-import { beginGoogleAuthorization, completeGoogleAuthorization } from "./google-oauth";
+import { beginGoogleAuthorization, completeGoogleAuthorization, GOOGLE_OAUTH_TIMEOUTS, revokeGoogleToken } from "./google-oauth";
+import { GoogleApiError } from "./google-api";
 import * as auth from "./auth";
 import * as jose from "jose";
 import { decryptGoogleRefreshToken } from "./google-token-crypto";
@@ -113,6 +114,34 @@ describe("Google OAuth", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("logs sanitized OAuth token endpoint failures without response details", async () => {
+    vi.mocked(auth.consumeOAuthTransaction).mockResolvedValueOnce({
+      operation: "login", codeVerifier: "synthetic-verifier", nonce: "nonce",
+    } as never);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(JSON.stringify({
+      error: "invalid_grant",
+      error_description: "synthetic private email and refresh-token",
+    }), { status: 400 }));
+
+    await expect(completeGoogleAuthorization({} as never, "state", "authorization-code"))
+      .rejects.toThrow("could not be completed");
+
+    const completion = JSON.parse(String(error.mock.calls.find(([line]) =>
+      String(line).includes("google.oauth.token_exchange.completed"),
+    )?.[0])) as Record<string, unknown>;
+    expect(completion).toMatchObject({
+      event: "google.oauth.token_exchange.completed",
+      operation: "oauth.token",
+      outcome: "failure",
+      errorCategory: "upstream_error",
+      statusCode: 400,
+      durationMs: expect.any(Number),
+    });
+    expect(JSON.stringify([info.mock.calls, completion])).not.toMatch(/synthetic private email|refresh-token|authorization-code|synthetic-verifier/);
+  });
+
   it("does not transfer a Google identity linked to another application user", async () => {
     vi.stubEnv("GOOGLE_TOKEN_ENCRYPTION_KEY", Buffer.alloc(32, 9).toString("base64"));
     vi.mocked(auth.getGoogleConfig).mockReturnValue({ clientId: "client-id", clientSecret: "client-secret", redirectUri: "http://localhost/callback" });
@@ -125,5 +154,45 @@ describe("Google OAuth", () => {
 
     await expect(completeGoogleAuthorization({} as never, "state", "code")).rejects.toThrow("GOOGLE_IDENTITY_ALREADY_LINKED");
     expect(auth.saveGoogleAccount).toHaveBeenCalledWith(expect.objectContaining({ userId: "initiator", label: "personal" }));
+  });
+
+  it("enforces bounded timeout on completeGoogleAuthorization token exchange", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(auth.getGoogleConfig).mockReturnValue({ clientId: "client-id", clientSecret: "client-secret", redirectUri: "http://localhost/callback" });
+      vi.mocked(auth.consumeOAuthTransaction).mockResolvedValueOnce({
+        operation: "login", codeVerifier: "verifier", nonce: "nonce",
+      } as never);
+      vi.spyOn(globalThis, "fetch").mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+      }));
+
+      const promise = completeGoogleAuthorization({} as never, "state", "code").catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(GOOGLE_OAUTH_TIMEOUTS.tokenExchangeMs + 1);
+      const err = await promise;
+      expect(err).toBeInstanceOf(GoogleApiError);
+      expect((err as GoogleApiError).category).toBe("TIMEOUT");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("enforces short bounded timeout on revokeGoogleToken", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(auth.getGoogleConfig).mockReturnValue({ clientId: "client-id", clientSecret: "client-secret", redirectUri: "http://localhost/callback" });
+      vi.spyOn(globalThis, "fetch").mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+      }));
+
+      const promise = revokeGoogleToken("refresh-token").catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(GOOGLE_OAUTH_TIMEOUTS.revokeMs + 1);
+      const err = await promise;
+      expect(err).toBeInstanceOf(GoogleApiError);
+      expect((err as GoogleApiError).category).toBe("TIMEOUT");
+      expect(GOOGLE_OAUTH_TIMEOUTS.revokeMs).toBeLessThanOrEqual(5_000);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

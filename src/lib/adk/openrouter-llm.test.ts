@@ -127,12 +127,61 @@ describe("OpenRouterLlm", () => {
     await expect(async () => { for await (const item of new OpenRouterLlm().generateContentAsync(request())) { void item; } }).rejects.toMatchObject({ code: "TIMEOUT" });
   });
 
+  it("logs sanitized provider failures and caller cancellation", async () => {
+    vi.stubEnv("OPENROUTER_MODEL", "provider/model");
+    vi.stubEnv("OPENROUTER_API_KEY", "synthetic-api-secret");
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      globalThis.fetch = vi.fn().mockRejectedValue(new Error("synthetic private prompt and Bearer synthetic-api-secret"));
+      await expect(async () => {
+        for await (const item of new OpenRouterLlm().generateContentAsync(request())) void item;
+      }).rejects.toMatchObject({ code: "UPSTREAM" });
+      const failure = JSON.parse(String(error.mock.calls[0][0])) as Record<string, unknown>;
+      expect(failure).toMatchObject({
+        event: "llm.request.completed",
+        operation: "openrouter",
+        outcome: "failure",
+        errorCategory: "network_error",
+        durationMs: expect.any(Number),
+      });
+
+      const controller = new AbortController();
+      controller.abort();
+      globalThis.fetch = vi.fn().mockRejectedValue(new DOMException("synthetic private prompt", "AbortError"));
+      await expect(async () => {
+        for await (const item of new OpenRouterLlm().generateContentAsync(request(), false, controller.signal)) void item;
+      }).rejects.toMatchObject({ code: "REQUEST" });
+      const cancellation = JSON.parse(String(warn.mock.calls[0][0])) as Record<string, unknown>;
+      expect(cancellation).toMatchObject({
+        event: "llm.request.completed",
+        operation: "openrouter",
+        outcome: "cancellation",
+      });
+      expect(JSON.stringify([failure, cancellation])).not.toMatch(/synthetic private prompt|synthetic-api-secret|Bearer/);
+    } finally {
+      info.mockRestore();
+      error.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
   it("fails closed when an ADK tool is not a function declaration", async () => {
     vi.stubEnv("OPENROUTER_MODEL", "provider/model"); vi.stubEnv("OPENROUTER_API_KEY", "secret-key");
     const fetch = vi.fn(); globalThis.fetch = fetch;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const unsupported = { ...request(), config: { tools: [{ googleSearch: {} }] } } as unknown as LlmRequest;
     await expect(async () => { for await (const item of new OpenRouterLlm().generateContentAsync(unsupported)) { void item; } }).rejects.toMatchObject({ code: "UNSUPPORTED" });
     expect(fetch).not.toHaveBeenCalled();
+    expect(JSON.parse(String(error.mock.calls[0][0]))).toMatchObject({
+      event: "llm.request.completed",
+      operation: "openrouter",
+      outcome: "failure",
+      errorCategory: "unsupported_operation",
+    });
+    error.mockRestore();
   });
 
   it("fails clearly for streaming and live connections", async () => {

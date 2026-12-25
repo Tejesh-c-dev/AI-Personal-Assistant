@@ -112,7 +112,7 @@ async function main() {
         NODE_ENV: "development",
         DATABASE_URL: databaseUrl,
         DATABASE_URL_UNPOOLED: "",
-        USE_ADK: "true",
+        TAVILY_API_KEY: "",
         LLM_PROVIDER: "openrouter",
         OPENROUTER_API_KEY: "local-chat-test-key",
         OPENROUTER_MODEL: "synthetic/local-test-model",

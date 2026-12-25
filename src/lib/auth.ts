@@ -270,7 +270,8 @@ export async function saveGoogleAccount(input: { userId: string; label: string; 
   if (existing) {
     await db
       .update(googleAccounts)
-      .set({ identityId: identity.id, refreshTokenCiphertext: input.refreshTokenCiphertext, grantedScopes: input.grantedScopes, status: "active", updatedAt: new Date() })
+      // Rotate on every reconnect, including A -> B -> A. Label renames retain this version.
+      .set({ identityId: identity.id, connectionId: sql`gen_random_uuid()`, refreshTokenCiphertext: input.refreshTokenCiphertext, grantedScopes: input.grantedScopes, status: "active", updatedAt: new Date() })
       .where(and(eq(googleAccounts.id, existing.id), eq(googleAccounts.userId, input.userId)));
   } else {
     await db.insert(googleAccounts).values({
@@ -291,10 +292,10 @@ export async function findGoogleAccount(userId: string, label: string) {
   return account ?? null;
 }
 
-export async function markGoogleAccountRevoked(userId: string, label: string, expectedAccountId?: string) {
+export async function markGoogleAccountRevoked(userId: string, label: string, expectedAccountId: string, connectionId: string) {
   const normalizedLabel = label.trim().toLowerCase();
   await getDatabase().update(googleAccounts).set({ status: "revoked", updatedAt: new Date() })
-    .where(and(eq(googleAccounts.userId, userId), sql`LOWER(${googleAccounts.label}) = LOWER(${normalizedLabel})`, ...(expectedAccountId ? [eq(googleAccounts.id, expectedAccountId)] : [])));
+    .where(and(eq(googleAccounts.userId, userId), sql`LOWER(${googleAccounts.label}) = LOWER(${normalizedLabel})`, eq(googleAccounts.id, expectedAccountId), eq(googleAccounts.connectionId, connectionId)));
 }
 
 export async function deleteGoogleAccount(userId: string, label: string) {

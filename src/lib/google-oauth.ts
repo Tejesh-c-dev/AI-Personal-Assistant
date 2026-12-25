@@ -16,6 +16,60 @@ import {
   saveGoogleAccount,
 } from "./auth";
 import { encryptGoogleRefreshToken } from "./google-token-crypto";
+import { GoogleApiError } from "./google-api";
+import { logEvent, type OperationOutcome } from "./observability";
+
+export const GOOGLE_OAUTH_TIMEOUTS = {
+  tokenExchangeMs: 10_000,
+  revokeMs: 5_000,
+} as const;
+
+function logOAuthOutcome(
+  event: string,
+  startedAt: number,
+  outcome: OperationOutcome,
+  errorCategory?: "authorization" | "invalid_response" | "network_error" | "timeout" | "upstream_auth" | "upstream_error",
+  statusCode?: number,
+) {
+  logEvent(outcome === "success" ? "info" : outcome === "failure" ? "error" : "warn", event, {
+    operation: "oauth.token",
+    durationMs: Math.max(0, Date.now() - startedAt),
+    outcome,
+    ...(errorCategory ? { errorCategory } : {}),
+    ...(statusCode ? { statusCode } : {}),
+  });
+}
+
+function createOAuthTimeoutSignal(timeoutMs: number, callerSignal?: AbortSignal) {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onTimeout = () => {
+    timedOut = true;
+    controller.abort(new DOMException("The request timed out.", "TimeoutError"));
+  };
+
+  const onCallerAbort = () => {
+    controller.abort(callerSignal?.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+  };
+
+  if (callerSignal?.aborted) {
+    onCallerAbort();
+  } else {
+    callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+  }
+
+  const timer = setTimeout(onTimeout, timeoutMs);
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener("abort", onCallerAbort);
+    },
+  };
+}
 
 const GOOGLE_AUTHORIZATION_ENDPOINT =
   "https://accounts.google.com/o/oauth2/v2/auth";
@@ -97,6 +151,7 @@ export async function completeGoogleAuthorization(
   response: NextResponse,
   state: string,
   code: string,
+  callerSignal?: AbortSignal,
 ) {
   const transaction = await consumeOAuthTransaction(state);
 
@@ -121,22 +176,60 @@ export async function completeGoogleAuthorization(
 
   const { clientId, clientSecret, redirectUri } = getGoogleConfig();
 
-  const tokenResponse = await fetch(GOOGLE_TOKEN_ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-    },
-    body: new URLSearchParams({
-      client_id: clientId,
-      client_secret: clientSecret,
-      code,
-      code_verifier: transaction.codeVerifier,
-      grant_type: "authorization_code",
-      redirect_uri: redirectUri,
-    }),
-  });
+  const timeoutHandle = createOAuthTimeoutSignal(
+    GOOGLE_OAUTH_TIMEOUTS.tokenExchangeMs,
+    callerSignal,
+  );
+  const tokenExchangeStartedAt = Date.now();
+  logEvent("info", "google.oauth.token_exchange.started", { operation: "oauth.token" });
+  let tokenResponse: Response;
+  let tokenPayload: unknown;
+  try {
+    try {
+      tokenResponse = await fetch(GOOGLE_TOKEN_ENDPOINT, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          client_id: clientId,
+          client_secret: clientSecret,
+          code,
+          code_verifier: transaction.codeVerifier,
+          grant_type: "authorization_code",
+          redirect_uri: redirectUri,
+        }),
+        signal: timeoutHandle.signal,
+      });
+    } catch (error) {
+      if (timeoutHandle.didTimeout()) {
+        logOAuthOutcome("google.oauth.token_exchange.completed", tokenExchangeStartedAt, "timeout", "timeout");
+        throw new GoogleApiError({
+          category: "TIMEOUT",
+          retryable: true,
+          mayHaveExecuted: false,
+          operation: "oauth.token",
+          message: "Google authorization token exchange timed out.",
+        });
+      }
+      if (callerSignal?.aborted) {
+        logOAuthOutcome("google.oauth.token_exchange.completed", tokenExchangeStartedAt, "cancellation");
+        throw callerSignal.reason ?? error;
+      }
+      logOAuthOutcome("google.oauth.token_exchange.completed", tokenExchangeStartedAt, "failure", "network_error");
+      throw new GoogleApiError({
+        category: "NETWORK_ERROR",
+        retryable: true,
+        mayHaveExecuted: false,
+        operation: "oauth.token",
+        message: "Google authorization could not be completed.",
+      });
+    }
 
-  const tokenPayload: unknown = await tokenResponse.json().catch(() => null);
+    tokenPayload = await tokenResponse.json().catch(() => null);
+  } finally {
+    timeoutHandle.cleanup();
+  }
 
   if (
     !tokenResponse.ok ||
@@ -145,8 +238,24 @@ export async function completeGoogleAuthorization(
     (transaction.operation === "connect" &&
       typeof tokenPayload.refresh_token !== "string")
   ) {
+    logOAuthOutcome(
+      "google.oauth.token_exchange.completed",
+      tokenExchangeStartedAt,
+      "failure",
+      !tokenResponse.ok
+        ? tokenResponse.status === 401 ? "upstream_auth" : "upstream_error"
+        : "invalid_response",
+      tokenResponse.status,
+    );
     throw new Error("Google authorization could not be completed.");
   }
+  logOAuthOutcome(
+    "google.oauth.token_exchange.completed",
+    tokenExchangeStartedAt,
+    "success",
+    undefined,
+    tokenResponse.status,
+  );
 
   const { payload } = await jwtVerify(tokenPayload.id_token, GOOGLE_JWKS, {
     issuer: GOOGLE_ISSUER,
@@ -197,21 +306,67 @@ export async function completeGoogleAuthorization(
   setSessionCookie(response, sessionToken);
 }
 
-export async function revokeGoogleToken(token: string): Promise<void> {
+export async function revokeGoogleToken(
+  token: string,
+  callerSignal?: AbortSignal,
+): Promise<void> {
   const { clientId } = getGoogleConfig();
+  const timeoutHandle = createOAuthTimeoutSignal(
+    GOOGLE_OAUTH_TIMEOUTS.revokeMs,
+    callerSignal,
+  );
+  const revokeStartedAt = Date.now();
+  logEvent("info", "google.oauth.token_revocation.started", { operation: "oauth.token" });
 
-  const response = await fetch(GOOGLE_REVOCATION_ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-    },
-    body: new URLSearchParams({
-      token,
-      client_id: clientId,
-    }),
-  });
+  try {
+    let response: Response;
+    try {
+      response = await fetch(GOOGLE_REVOCATION_ENDPOINT, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          token,
+          client_id: clientId,
+        }),
+        signal: timeoutHandle.signal,
+      });
+    } catch (error) {
+      if (timeoutHandle.didTimeout()) {
+        logOAuthOutcome("google.oauth.token_revocation.completed", revokeStartedAt, "timeout", "timeout");
+        throw new GoogleApiError({
+          category: "TIMEOUT",
+          retryable: false,
+          mayHaveExecuted: false,
+          message: "Google token revocation timed out.",
+        });
+      }
+      if (callerSignal?.aborted) {
+        logOAuthOutcome("google.oauth.token_revocation.completed", revokeStartedAt, "cancellation");
+        throw callerSignal.reason ?? error;
+      }
+      logOAuthOutcome("google.oauth.token_revocation.completed", revokeStartedAt, "failure", "network_error");
+      throw new GoogleApiError({
+        category: "NETWORK_ERROR",
+        retryable: false,
+        mayHaveExecuted: false,
+        message: "Google token revocation failed.",
+      });
+    }
 
-  if (!response.ok) {
-    throw new Error("Google token revocation failed.");
+    if (!response.ok) {
+      logOAuthOutcome(
+        "google.oauth.token_revocation.completed",
+        revokeStartedAt,
+        "failure",
+        response.status === 401 ? "upstream_auth" : "upstream_error",
+        response.status,
+      );
+      throw new Error("Google token revocation failed.");
+    }
+    logOAuthOutcome("google.oauth.token_revocation.completed", revokeStartedAt, "success", undefined, response.status);
+  } finally {
+    timeoutHandle.cleanup();
   }
 }

@@ -11,6 +11,7 @@ vi.mock("../../../../lib/adk/confirmation-handler", () => ({ handleConfirmation:
 vi.mock("../../../../lib/google-write-approvals", () => ({ listGoogleWriteApprovals: mocks.listGoogleWriteApprovals, rejectGoogleWriteApproval: mocks.rejectGoogleWriteApproval }));
 
 import { GET, POST } from "./route";
+import { ApprovalInvalidatedError } from "../../../../lib/google-api";
 
 const user = { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" };
 const conversationId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -37,7 +38,14 @@ describe("approval action API", () => {
     const response = await post("confirm");
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ status: "approved", result: "Email sent." });
-    expect(mocks.handleConfirmation).toHaveBeenCalledWith({ approvalId, user, conversation });
+    expect(mocks.handleConfirmation).toHaveBeenCalledWith({ approvalId, user, conversation, signal: expect.any(AbortSignal) });
+  });
+
+  it("retires a stale card and asks for a new proposal", async () => {
+    mocks.handleConfirmation.mockRejectedValueOnce(new ApprovalInvalidatedError());
+    const response = await post("confirm");
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ status: "rejected", error: expect.stringContaining("Request a new proposal") });
   });
 
   it("rejects through the atomic secure cancellation function", async () => {
@@ -81,12 +89,31 @@ describe("approval action API", () => {
     expect(await response.json()).toMatchObject({ status: "approved" });
   });
 
+  it("permits manual retry only after the repository reports pending again", async () => {
+    mocks.handleConfirmation.mockRejectedValueOnce(new Error("transient pre-dispatch failure"));
+    const response = await post("confirm");
+    expect(response.status).toBe(502);
+    expect(await response.json()).toMatchObject({ status: "pending", retryable: true });
+    expect(mocks.handleConfirmation).toHaveBeenCalledOnce();
+  });
+
   it("returns failed or uncertain execution state without suggesting a retry", async () => {
     mocks.handleConfirmation.mockRejectedValue(new Error("CONFIRMATION_EXECUTION_FAILED"));
     mocks.listGoogleWriteApprovals.mockResolvedValue([{ approvalId, status: "uncertain" }]);
     const response = await post("confirm");
     expect(response.status).toBe(502);
     expect(await response.json()).toMatchObject({ status: "uncertain" });
+  });
+
+  it("returns failed status with a rejection message when upstream definitively rejected the write", async () => {
+    mocks.handleConfirmation.mockRejectedValue(new Error("CONFIRMATION_EXECUTION_FAILED"));
+    mocks.listGoogleWriteApprovals.mockResolvedValue([{ approvalId, status: "failed" }]);
+    const response = await post("confirm");
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({
+      status: "failed",
+      error: "The Google operation was rejected and did not execute.",
+    });
   });
 
   it("returns only safe status data from the owner-scoped read endpoint", async () => {

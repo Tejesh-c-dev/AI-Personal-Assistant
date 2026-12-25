@@ -12,62 +12,18 @@
 
 The existing application is a multi-user AI personal productivity assistant built on Next.js 16 (App Router) with React 19 and Tailwind CSS. It connects to Google Workspace APIs (Gmail, Google Calendar, Google Docs) across multiple user-connected Google accounts (e.g. Personal, Official, or custom dynamic labels).
 
-Currently, agent orchestration is delegated externally to an **n8n workflow** over an HTTP webhook (`/api/chat` -> n8n Webhook -> LangChain Agent in n8n -> callback to `/api/google/broker` -> Google APIs).
-
-```mermaid
-flowchart TD
-    subgraph Browser ["Client (Browser)"]
-        UI["Chat UI (chat-workspace.tsx)"]
-    end
-
-    subgraph NextJS ["Next.js App Server (Vercel)"]
-        ChatRoute["POST /api/chat"]
-        AuthModule["Auth & Crypto (auth.ts / google-token-crypto.ts)"]
-        BrokerRoute["POST /api/google/broker"]
-        DB[(Neon PostgreSQL / Drizzle ORM)]
-    end
-
-    subgraph N8N ["External Orchestrator (n8n)"]
-        Webhook["Webhook Node"]
-        Agent["LangChain AI Agent (DeepSeek via OpenRouter)"]
-        HttpTools["HTTP Request Tools (18+ account-specific nodes)"]
-    end
-
-    subgraph GoogleCloud ["Google APIs"]
-        Gmail["Gmail API"]
-        Calendar["Google Calendar API"]
-        Docs["Google Docs & Drive API"]
-    end
-
-    UI -->|"POST /api/chat (JSON: message, sessionId, account)"| ChatRoute
-    ChatRoute -->|"Verify Session & Account"| AuthModule
-    ChatRoute -->|"Issue Capabilities & Approvals"| DB
-    ChatRoute -->|"POST Webhook (Capabilities + Prompt)"| Webhook
-    Webhook --> Agent
-    Agent --> HttpTools
-    HttpTools -->|"POST /api/google/broker (Bearer Capability)"| BrokerRoute
-    BrokerRoute -->|"Verify Nonce & Scope"| DB
-    BrokerRoute -->|"Decrypt Refresh Token & Refresh Access Token"| AuthModule
-    BrokerRoute -->|"Authenticated Request"| GoogleCloud
-    HttpTools -->|"Tool Result"| Agent
-    Agent -->|"Final Text"| Webhook
-    Webhook -->|"Response JSON"| ChatRoute
-    ChatRoute -->|"Persist Assistant Message"| DB
-    ChatRoute -->|"Response JSON"| UI
-```
+Next.js runs an ADK agent for each ordinary turn. Google tools use the internal broker. Public search calls Tavily over REST. The application processes confirmations directly.
 
 ### 1.2 Component-by-Component Audit Findings
 
 | Component | File Path | Current Role | Migration Fate |
 |---|---|---|---|
-| **Chat API Route** | `src/app/api/chat/route.ts` | Validates session, creates/updates conversation, issues cryptographic capabilities, posts to n8n webhook, saves response to DB. | **Replace orchestration:** Replace `fetch(webhookUrl)` with direct ADK `Runner` invocation; retain all session, conversation, capability validation, and deterministic approval checks. |
-| **Broker Route** | `src/app/api/google/broker/route.ts` | Public HTTP broker endpoint. Receives operation + capability JWT, verifies nonce and signature, executes Google API calls. | **Retain:** Keep available for backwards compatibility or invoke verified capability pipeline directly. |
+| **Chat API Route** | `src/app/api/chat/route.ts` | Authenticates sessions, runs ADK and persists messages. | Preserve deterministic approvals. |
 | **Google Broker Service** | `src/lib/google-api.ts` | Performs token refreshes, calls Gmail/Calendar/Docs endpoints, issues and verifies JWT capabilities with database nonces. | **Retain 100% unmodified:** Complete core capability and broker security logic remains intact. |
 | **Write Approval System** | `src/lib/google-write-approvals.ts` | Manages 15-minute pending write proposals in `google_write_approvals` table; enforces single-use atomic consumption. | **Retain 100% unmodified:** Proposal creation and consumption logic remains intact. |
 | **OAuth & Token Crypto** | `src/lib/auth.ts`, `src/lib/google-oauth.ts`, `src/lib/google-token-crypto.ts` | Google OAuth 2.0 PKCE flow, AES-256-GCM token encryption/decryption, user account scoping, dynamic label management. | **Retain 100% unmodified:** Fully hardened, multi-user tenant-isolated security layer. |
 | **Database Schema & Drizzle** | `src/lib/db/schema.ts`, `drizzle/*` | Tables: `users`, `sessions`, `google_identities`, `google_accounts`, `oauth_transactions`, `google_capabilities`, `conversations`, `messages`, `google_write_approvals`. | **Retain 100% unmodified:** Zero schema changes or migrations required. |
 | **Chat UI Client** | `src/components/chat/*` | Chat workspace, message list, account selector, conversation switcher, non-streaming `fetch('/api/chat')`. | **Retain unmodified:** Existing JSON response schema `{ output: string }` remains fully preserved. |
-| **n8n Workflow** | `Personal_Assistant_Broker_Migration_FIXED.json` | LangChain agent with 18 duplicated HTTP request tool nodes, OpenRouter LLM, and in-memory buffer window memory. | **Decommission & Replace:** Replaced entirely by TypeScript ADK Agent (`LlmAgent`) and typed `FunctionTool` definitions. |
 
 ---
 
@@ -429,7 +385,7 @@ Official ADK TypeScript supports multi-model routing natively via model identifi
 
 ---
 
-## 7. Tool Migration Mapping (n8n -> ADK TypeScript)
+## 7. ADK tool mapping
 
 Dynamic tool generation based on active account connections (e.g. `personal`, `official`):
 
@@ -457,7 +413,7 @@ flowchart LR
     P3A["Phase 3A: Plan Corrections<br/>(COMPLETED)"] --> P3B["Phase 3B: Package Setup &<br/>Authorized Tool Factory"]
     P3B --> P3C["Phase 3C: Orchestrator &<br/>Deterministic Approvals"]
     P3C --> P3D["Phase 3D: Route Handler Migration<br/>(/api/chat)"]
-    P3D --> P3E["Phase 3E: End-to-End Verification<br/>& n8n Decommissioning"]
+    P3D --> P3E["Phase 3E: End-to-End Verification"]
 ```
 
 ### Phase 3B: Package Setup & Authorized Tool Factory
@@ -473,14 +429,14 @@ flowchart LR
 
 ### Phase 3D: Route Handler Migration (`/api/chat`)
 - Implement deterministic regex interception and SQL consumption for `CONFIRM <approvalId>`.
-- Replace `fetch(webhookUrl)` with internal ADK `Runner` invocation.
+- Invoke the internal ADK Runner.
 - Preserve identical JSON output `{ output: string }` for `chat-api.ts` compatibility.
 - Retain existing cookie and session management.
 
-### Phase 3E: End-to-End Verification & n8n Decommissioning
+### Phase 3E: End-to-End Verification
 - Verify multi-account tenant isolation (Personal vs Official vs Both).
 - Verify end-to-end two-phase write flow: proposal generation -> user confirmation -> deterministic execution.
-- Decommission n8n workflow and clean up unused n8n environment variables.
+- Verify search and Google authorization independently.
 
 ---
 
@@ -488,5 +444,4 @@ flowchart LR
 
 - **Planning only:** No npm packages installed, no source code modified, no database migrations, no environment variables altered.
 - **Zero infrastructure inflation:** No extra queues, no Redis, no foreign ORMs.
-- **n8n retention:** Existing n8n workflow remains active until Phase 3E is approved.
 - **Approval gate:** Awaiting user sign-off before Phase 3B begins.
