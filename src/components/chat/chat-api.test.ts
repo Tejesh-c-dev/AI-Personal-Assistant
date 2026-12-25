@@ -20,6 +20,21 @@ describe("chat API helpers", () => {
     vi.unstubAllGlobals();
   });
 
+  it("keeps a recovered approval actionable without retrying the request", async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(Response.json({ status: "pending", retryable: true, error: "Confirm again." }, { status: 502 }))
+      .mockResolvedValueOnce(Response.json({ status: "pending" }, { status: 502 }));
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      await expect(actOnApproval("approval", "conversation", "confirm"))
+        .resolves.toMatchObject({ status: "pending", error: "Confirm again." });
+      expect(fetcher).toHaveBeenCalledOnce();
+      await expect(actOnApproval("approval", "conversation", "confirm")).rejects.toThrow("could not be verified");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("maps the selected account and preserves the conversation session", () => {
     expect(createChatRequest("  Check my emails  ", "conversation-uuid", "Personal")).toEqual({
       message: "Check my emails",

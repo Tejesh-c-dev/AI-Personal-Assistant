@@ -72,16 +72,16 @@ try {
   if (drizzleSchemaExists) {
     const drizzleCount = (await client.query("select count(*) as c from drizzle.__drizzle_migrations")).rows[0].c;
     if (Number(drizzleCount) >= 10) {
-      // All 9 migrations (0000-0008) are recorded in drizzle journal; mark them applied in our tracker.
+      // Only mark migrations already applied by Drizzle.
       const files = await readdir(resolve("drizzle"));
-      for (let n = 0; n <= 9; n++) {
+      for (let n = 0; n <= 11 && n < Number(drizzleCount); n++) {
         const prefixNumber = String(n).padStart(4, "0");
         const migration = files.find((f) => f.startsWith(`${prefixNumber}_`) && f.endsWith(".sql"));
         if (migration) await client.query("insert into public._ai_personal_assistant_test_migrations(name) values($1) on conflict do nothing", [migration]);
       }
     }
   }
-  for (let n = 0; n <= 9; n++) {
+  for (let n = 0; n <= 11; n++) {
     const prefixNumber = String(n).padStart(4, "0");
     const migration = (await readdir(resolve("drizzle"))).find((file) => file.startsWith(`${prefixNumber}_`) && file.endsWith(".sql"));
     if (!migration) throw new Error(`Migration ${prefixNumber} is missing.`);
@@ -125,13 +125,29 @@ try {
   if (bAccount.rowCount !== 0) throw new Error("User A retrieved User B Google account.");
   executed.push("tenant-scoped conversation message and account lookups: cross-user records returned no rows");
   await rejected("cross-owner identity/account association", () => client.query("insert into google_accounts(user_id,identity_id,label,refresh_token_ciphertext) values($1,$2,'official','synthetic')", [a, ib]));
-  const approvalSql = "insert into google_write_approvals(user_id,conversation_id,account_label,google_account_id,operation,payload,expires_at) values($1,$2,'personal',$3,'gmail.send','{}',now()+interval '5 minutes')";
+  const approvalSql = "insert into google_write_approvals(user_id,conversation_id,account_label,google_account_id,operation,payload,expires_at,identity_id,connection_id) select $1,$2,label,id,'gmail.send','{}',now()+interval '5 minutes',identity_id,connection_id from google_accounts where id=$3";
+  const bindingFixture = `insert into google_write_approvals
+    (user_id,conversation_id,account_label,google_account_id,operation,payload,expires_at,identity_id,connection_id,status)
+    values ($1,$2,'personal',$3,'gmail.send','{}',now()+interval '5 minutes',$4,$5,$6) returning id`;
+  for (const [identity, connection] of [[ia, null], [null, ia], [null, null]]) {
+    try {
+      await client.query(bindingFixture, [a, ca, aa, identity, connection, "pending"]);
+      throw new Error("Pending approval accepted missing bindings.");
+    } catch (error) {
+      if (error.code !== "23514" || error.constraint !== "google_write_approvals_pending_binding_check") throw error;
+    }
+  }
+  const historical = await client.query(bindingFixture, [a, ca, aa, null, null, "approved"]);
+  synthetic.approvals.push(historical.rows[0].id);
+  await rejected("unbound historical row cannot return to pending", () =>
+    client.query("update google_write_approvals set status='pending' where id=$1", [historical.rows[0].id]));
+  executed.push("pending approvals require both bindings; unbound terminal history preserved");
   const initialApproval = await client.query(approvalSql + " returning id", [a, ca, aa]);
   synthetic.approvals.push(initialApproval.rows[0].id);
   executed.push("same-owner approval insert: succeeded");
   const repositoryPayload = { to: "approved@example.test", subject: "Synthetic approved payload", body: "Synthetic only" };
   const repositoryApproval = await client.query(
-    "insert into google_write_approvals(user_id,conversation_id,account_label,google_account_id,operation,payload,expires_at) values($1,$2,'personal',$3,'gmail.send',$4,now()+interval '5 minutes') returning id",
+    "insert into google_write_approvals(user_id,conversation_id,account_label,google_account_id,operation,payload,expires_at,identity_id,connection_id) select $1,$2,'personal',id,'gmail.send',$4,now()+interval '5 minutes',identity_id,connection_id from google_accounts where id=$3 returning id",
     [a, ca, aa, JSON.stringify(repositoryPayload)],
   );
   synthetic.approvals.push(repositoryApproval.rows[0].id);
@@ -148,6 +164,7 @@ try {
       DB_TEST_ACCOUNT_A: aa,
       DB_TEST_ACCOUNT_B: ab,
       DB_TEST_APPROVAL: repositoryApproval.rows[0].id,
+      DB_TEST_RECONNECT_APPROVAL: initialApproval.rows[0].id,
       DB_TEST_APPROVAL_PAYLOAD: JSON.stringify(repositoryPayload),
     },
   });
@@ -157,7 +174,7 @@ try {
   console.log(repositoryCheck.stdout.trim());
   await rejected("cross-owner approval conversation", () => client.query(approvalSql, [a, cb, aa]));
   await rejected("cross-owner approval account", () => client.query(approvalSql, [a, ca, ab]));
-  await rejected("cross-owner conversation reference", () => client.query("insert into google_write_approvals(user_id,conversation_id,account_label,google_account_id,operation,payload,expires_at) values($1,$2,'personal',$3,'gmail.send','{}',now()+interval '5 minutes')", [a, cb, aa]));
+  await rejected("cross-owner conversation reference", () => client.query("insert into google_write_approvals(user_id,conversation_id,account_label,google_account_id,operation,payload,expires_at,identity_id,connection_id) select $1,$2,label,id,'gmail.send','{}',now()+interval '5 minutes',identity_id,connection_id from google_accounts where id=$3", [a, cb, aa]));
   const approval = await client.query(approvalSql + " returning id", [a, ca, aa]);
   synthetic.approvals.push(approval.rows[0].id);
   const competingClient = new Client({ connectionString: raw });
@@ -180,7 +197,7 @@ try {
   executed.push("approval atomicity: wrong user/conversation rejected; concurrent consume had exactly one winner; replay rejected");
 
   const expiredApproval = await client.query(
-    "insert into google_write_approvals(user_id,conversation_id,account_label,google_account_id,operation,payload,expires_at) values($1,$2,'personal',$3,'gmail.send',$4,now()-interval '1 minute') returning id",
+    "insert into google_write_approvals(user_id,conversation_id,account_label,google_account_id,operation,payload,expires_at,identity_id,connection_id) select $1,$2,label,id,'gmail.send',$4,now()-interval '1 minute',identity_id,connection_id from google_accounts where id=$3 returning id",
     [a, ca, aa, JSON.stringify({ to: "allowed@example.test" })],
   );
   synthetic.approvals.push(expiredApproval.rows[0].id);
@@ -245,7 +262,7 @@ try {
 
   // ON UPDATE CASCADE: rename label propagates to google_write_approvals
   const dynApprovalId = (await client.query(
-    "insert into google_write_approvals(user_id,conversation_id,account_label,google_account_id,operation,payload,expires_at) values($1,$2,'my-work-label',$3,'gmail.send','{}',now()+interval '5 minutes') returning id",
+    approvalSql + " returning id",
     [a, ca, aDynAcct]
   )).rows[0].id;
   synthetic.approvals.push(dynApprovalId);

@@ -10,6 +10,7 @@ import {
   verifyGoogleCapability,
   type GoogleApiErrorCategory,
   type GoogleReadOperation,
+  type GoogleAccountBinding,
 } from "../google-api";
 
 const MAX_SEARCH_RESULTS = 20;
@@ -104,12 +105,15 @@ async function executeWithReadCapability<T>(
   userId: string,
   label: string,
   operation: GoogleReadOperation,
-  fn: (expectedAccountId: string) => Promise<T>,
+  fn: (binding: GoogleAccountBinding) => Promise<T>,
 ): Promise<T | ReadToolErrorResult> {
   try {
     const token = await issueGoogleCapability(userId, label, [operation]);
     const verified = await verifyGoogleCapability(token, userId, label, operation);
-    return await fn(verified.accountId);
+    if (!verified?.id || !verified.identityId || !verified.connectionId) {
+      throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
+    }
+    return await fn(verified);
   } catch (error) {
     if (error instanceof GoogleAuthorizationError || error instanceof GoogleApiError) {
       return formatReadToolError(label, operation, error);
@@ -277,8 +281,8 @@ export function buildReadTools(ctx: ReadToolContext): FunctionTool[] {
           const maxResults = Math.min(Math.max(Number.isFinite(num) ? Math.trunc(num) : 10, 1), MAX_SEARCH_RESULTS);
           const signal = toolContext?.abortSignal;
 
-          return executeWithReadCapability(userId, label, "gmail.search", async (expectedAccountId) => {
-            const raw = await googleBroker.searchGmail(userId, label, query, maxResults, expectedAccountId, ...(signal ? [signal] : []));
+          return executeWithReadCapability(userId, label, "gmail.search", async (binding) => {
+            const raw = await googleBroker.searchGmail(userId, label, query, maxResults, binding, ...(signal ? [signal] : []));
             if (raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).messages)) {
               const list = ((raw as Record<string, unknown>).messages as Array<Record<string, unknown>>).slice(0, maxResults);
               const fetchMetadata = typeof googleBroker.getGmailMessageMetadata === "function"
@@ -292,7 +296,7 @@ export function buildReadTools(ctx: ReadToolContext): FunctionTool[] {
               const settled = await mapWithConcurrency(list, GMAIL_METADATA_CONCURRENCY, async (item) => {
                 const id = typeof item.id === "string" ? item.id.trim() : "";
                 if (!id) return item;
-                const detail = await fetchMetadata(userId, label, id, expectedAccountId, ...(signal ? [signal] : []));
+                const detail = await fetchMetadata(userId, label, id, binding, ...(signal ? [signal] : []));
                 if (!detail || typeof detail !== "object") return item;
                 const sanitized = sanitizeGmailMessage(detail);
                 return {
@@ -362,8 +366,8 @@ export function buildReadTools(ctx: ReadToolContext): FunctionTool[] {
           }
           const signal = toolContext?.abortSignal;
 
-          return executeWithReadCapability(userId, label, "gmail.get", async (expectedAccountId) => {
-            const raw = await googleBroker.getGmailMessage(userId, label, messageId, expectedAccountId, ...(signal ? [signal] : []));
+          return executeWithReadCapability(userId, label, "gmail.get", async (binding) => {
+            const raw = await googleBroker.getGmailMessage(userId, label, messageId, binding, ...(signal ? [signal] : []));
             return sanitizeGmailMessage(raw);
           });
         },
@@ -410,8 +414,8 @@ export function buildReadTools(ctx: ReadToolContext): FunctionTool[] {
 
           const signal = toolContext?.abortSignal;
 
-          return executeWithReadCapability(userId, label, "calendar.list", async (expectedAccountId) => {
-            const raw = await googleBroker.listCalendarEvents(userId, label, calendarId, timeMin, timeMax, expectedAccountId, ...(signal ? [signal] : []));
+          return executeWithReadCapability(userId, label, "calendar.list", async (binding) => {
+            const raw = await googleBroker.listCalendarEvents(userId, label, calendarId, timeMin, timeMax, binding, ...(signal ? [signal] : []));
             if (raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).items)) {
               const items = (raw as Record<string, unknown>).items as Array<Record<string, unknown>>;
               return {
@@ -462,8 +466,8 @@ export function buildReadTools(ctx: ReadToolContext): FunctionTool[] {
           const calendarId = typeof input.calendarId === "string" && input.calendarId.trim() ? input.calendarId.trim() : "primary";
           const signal = toolContext?.abortSignal;
 
-          return executeWithReadCapability(userId, label, "calendar.get", async (expectedAccountId) => {
-            const ev = (await googleBroker.getCalendarEvent(userId, label, eventId, calendarId, expectedAccountId, ...(signal ? [signal] : []))) as Record<string, unknown>;
+          return executeWithReadCapability(userId, label, "calendar.get", async (binding) => {
+            const ev = (await googleBroker.getCalendarEvent(userId, label, eventId, calendarId, binding, ...(signal ? [signal] : []))) as Record<string, unknown>;
             if (!ev || typeof ev !== "object") return {};
             return {
               id: ev.id,
@@ -518,19 +522,19 @@ export function buildReadTools(ctx: ReadToolContext): FunctionTool[] {
             return { files, ...(typeof result.nextPageToken === "string" ? { nextPageToken: result.nextPageToken } : {}) };
           };
 
-          return executeWithReadCapability(userId, label, "docs.search", async (expectedAccountId) => {
+          return executeWithReadCapability(userId, label, "docs.search", async (binding) => {
             if (matchMode === "auto") {
-              const exactRaw = await googleBroker.searchDocuments(userId, label, name, "exact", pageToken, expectedAccountId, ...(signal ? [signal] : []));
+              const exactRaw = await googleBroker.searchDocuments(userId, label, name, "exact", pageToken, binding, ...(signal ? [signal] : []));
               const exactMapped = mapFiles(exactRaw);
               if (exactMapped.files.length > 0 || pageToken) {
                 return { ...exactMapped, matchModeUsed: "exact" as const };
               }
-              const partialRaw = await googleBroker.searchDocuments(userId, label, name, "partial", undefined, expectedAccountId, ...(signal ? [signal] : []));
+              const partialRaw = await googleBroker.searchDocuments(userId, label, name, "partial", undefined, binding, ...(signal ? [signal] : []));
               const partialMapped = mapFiles(partialRaw);
               return { ...partialMapped, matchModeUsed: "partial" as const };
             }
 
-            const raw = await googleBroker.searchDocuments(userId, label, name, matchMode, pageToken, expectedAccountId, ...(signal ? [signal] : []));
+            const raw = await googleBroker.searchDocuments(userId, label, name, matchMode, pageToken, binding, ...(signal ? [signal] : []));
             return mapFiles(raw);
           });
         },
@@ -563,8 +567,8 @@ export function buildReadTools(ctx: ReadToolContext): FunctionTool[] {
           }
           const signal = toolContext?.abortSignal;
 
-          return executeWithReadCapability(userId, label, "docs.get", async (expectedAccountId) => {
-            const doc = (await googleBroker.getDocument(userId, label, documentId, expectedAccountId, ...(signal ? [signal] : []))) as Record<string, unknown>;
+          return executeWithReadCapability(userId, label, "docs.get", async (binding) => {
+            const doc = (await googleBroker.getDocument(userId, label, documentId, binding, ...(signal ? [signal] : []))) as Record<string, unknown>;
             if (!doc || typeof doc !== "object") return {};
             return {
               documentId: doc.documentId,
@@ -612,8 +616,8 @@ export function buildReadTools(ctx: ReadToolContext): FunctionTool[] {
           const mimeType = rawMime;
           const signal = toolContext?.abortSignal;
 
-          return executeWithReadCapability(userId, label, "docs.export", async (expectedAccountId) => {
-            const text = await googleBroker.exportDocument(userId, label, documentId, mimeType, expectedAccountId, ...(signal ? [signal] : []));
+          return executeWithReadCapability(userId, label, "docs.export", async (binding) => {
+            const text = await googleBroker.exportDocument(userId, label, documentId, mimeType, binding, ...(signal ? [signal] : []));
             const str = typeof text === "string" ? text : "";
             return {
               documentId,

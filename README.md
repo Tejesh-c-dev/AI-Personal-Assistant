@@ -24,7 +24,11 @@ The script checks a text response, the required privacy routing fields, and a sy
 
 Signed-in users can chat and search the web without connecting Gmail, Calendar or Docs. Google operations require separate account authorization. Write proposals require explicit confirmation. The internal Google broker runs in the Next.js process.
 
-Set `GEMINI_API_KEY` for Gemini or configure OpenRouter as above. Set `TAVILY_API_KEY` on the server to enable search. The ADK tool sends a public phrase from the current message to Tavily and returns up to five sources. Use public terms only. OpenRouter privacy settings apply to inference, not to the separate Tavily request. Without a search key, the tool reports that search is unavailable.
+Set `GEMINI_API_KEY` for Gemini or configure OpenRouter as above. The default is [Gemini 3.6 Flash](https://ai.google.dev/gemini-api/docs/models/gemini-3.6-flash). Set `GOOGLE_GEMINI_MODEL` to override it with a supported function-calling model. Set `TAVILY_API_KEY` on the server to enable search. Use a standalone command such as `Search Berlin weather`, `Search for private schools in Boston`, or `Look up password managers`. The server accepts only complete commands for a limited vocabulary of public topics and cities in [web-search.ts](src/lib/adk/web-search.ts). It sends the exact public phrase and a five-result limit to Tavily. The model must match that phrase. Extra context, unsupported languages or topics, and reformulations require a fresh message. A refusal blocks further calls for that turn. Google write approvals cannot override this policy.
+
+This conservative policy blocks many legitimate searches. A public term or date can still have private meaning to its author. Use only terms you intend to disclose to Tavily. OpenRouter privacy settings cover inference and do not extend to Tavily.
+
+If a temporary OAuth failure occurs before a Google write, an unexpired approval can return to pending for explicit confirmation with a fresh capability. A verified connection mismatch retires the approval. Check the Google account before acting again if a write has an uncertain result.
 
 `CHAT_TIMEOUT_MS` defaults to 150000. Use a positive value within the route's 180-second runtime limit. Each search has a 10-second deadline.
 
@@ -87,6 +91,18 @@ To learn more about Next.js, take a look at the following resources:
 You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
 
 ## Deploy on Vercel
+
+For Gemini, configure `GEMINI_API_KEY` server-side in each Vercel environment and remove stale model overrides or set `GOOGLE_GEMINI_MODEL=gemini-3.6-flash`. For OpenRouter, keep the existing provider and zero-data-retention routing settings.
+
+### Google approval binding rollout
+
+1. Schedule a maintenance window. Stop routing traffic to every old instance, including direct deployment URLs. Drain in-flight confirmations, proposals and account reconnects before starting the migration. Keep these routes closed during the cutover.
+2. Apply `0010_google_approval_binding` then `0011_require_pending_approval_binding` through the PostgreSQL migrator. If 0010 is already recorded, apply only the outstanding migration. Verify that every account has a connection ID, the pending binding constraint is validated, and no pending row lacks either ID. Historical terminal records remain valid. Legacy unbound pending rows are rejected and need fresh proposals.
+3. Serve only binding-aware builds. Verify that reconnects rotate the connection ID and invalidate previous proposals, while a label rename preserves the connection. Restore traffic after confirming all old workers have drained.
+
+**Mixed versions are unsafe.** The constraint blocks legacy pending inserts, but an old instance can still confirm a new bound proposal without checking its identity or connection. Rollback to `295e21e` is unsafe once binding-aware approvals exist. Any rollback must retain binding-aware confirmation and reconnect code. Keep traffic paused if no compatible build is available.
+
+The random UUID default rewrites the accounts table. The approvals update and constraint validation scan existing rows. PostgreSQL can hold exclusive locks until the migration transaction commits, including during validation. Allow for blocked reads and writes, rewrite space and WAL. Duration depends on table size and competing transactions and has not been measured here.
 
 The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
 

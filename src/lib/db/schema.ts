@@ -56,6 +56,7 @@ export const googleAccounts = pgTable(
     id: uuid("id").defaultRandom().primaryKey(),
     userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
     identityId: uuid("identity_id").notNull(),
+    connectionId: uuid("connection_id").defaultRandom().notNull(),
     label: text("label").notNull(),
     refreshTokenCiphertext: text("refresh_token_ciphertext").notNull(),
     grantedScopes: text("granted_scopes").array().notNull().default(sql`'{}'::text[]`),
@@ -140,6 +141,8 @@ export const googleWriteApprovals = pgTable("google_write_approvals", {
   conversationId: uuid("conversation_id").notNull().references(() => conversations.id, { onDelete: "cascade" }),
   accountLabel: text("account_label").notNull(),
   googleAccountId: uuid("google_account_id").notNull(),
+  identityId: uuid("identity_id"),
+  connectionId: uuid("connection_id"),
   operation: text("operation").notNull(),
     payload: text("payload").notNull(),
     displayDetails: text("display_details").notNull().default("{}"),
@@ -148,7 +151,9 @@ export const googleWriteApprovals = pgTable("google_write_approvals", {
     status: text("status").notNull().default("pending"),
     result: text("result"),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-  }, (table) => [index("google_write_approvals_user_conversation_idx").on(table.userId, table.conversationId), foreignKey({ columns: [table.userId, table.conversationId], foreignColumns: [conversations.userId, conversations.id], name: "google_write_approvals_conversation_owner_fk" }).onDelete("cascade"), foreignKey({ columns: [table.userId, table.googleAccountId, table.accountLabel], foreignColumns: [googleAccounts.userId, googleAccounts.id, googleAccounts.label], name: "google_write_approvals_account_owner_label_fk" }).onDelete("cascade").onUpdate("cascade"), check("google_write_approvals_label_check", sql`length(${table.accountLabel}) between 1 and 50`), check("google_write_approvals_status_check", sql`${table.status} in ('pending', 'confirming', 'approved', 'rejected', 'failed', 'uncertain')`)]);
+  }, (table) => [
+    check("google_write_approvals_pending_binding_check", sql`${table.status} <> 'pending' OR (${table.identityId} IS NOT NULL AND ${table.connectionId} IS NOT NULL)`),
+    index("google_write_approvals_user_conversation_idx").on(table.userId, table.conversationId), foreignKey({ columns: [table.userId, table.conversationId], foreignColumns: [conversations.userId, conversations.id], name: "google_write_approvals_conversation_owner_fk" }).onDelete("cascade"), foreignKey({ columns: [table.userId, table.googleAccountId, table.accountLabel], foreignColumns: [googleAccounts.userId, googleAccounts.id, googleAccounts.label], name: "google_write_approvals_account_owner_label_fk" }).onDelete("cascade").onUpdate("cascade"), check("google_write_approvals_label_check", sql`length(${table.accountLabel}) between 1 and 50`), check("google_write_approvals_status_check", sql`${table.status} in ('pending', 'confirming', 'approved', 'rejected', 'failed', 'uncertain')`)]);
 
 export const messages = pgTable(
   "messages",

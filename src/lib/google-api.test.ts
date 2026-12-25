@@ -17,30 +17,166 @@ const lastFetchCall = () => {
 };
 
 const scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send", "https://www.googleapis.com/auth/calendar.events", "https://www.googleapis.com/auth/documents", "https://www.googleapis.com/auth/drive.readonly"];
-const account = (overrides: Record<string, unknown> = {}) => ({ id: "account-1", userId: "user-1", identityId: "identity-1", accountType: "personal", refreshTokenCiphertext: "ciphertext", grantedScopes: scopes, status: "active", updatedAt: new Date("2026-01-01T00:00:00.000Z"), ...overrides });
+const account = (overrides: Record<string, unknown> = {}) => ({ id: "account-1", userId: "user-1", identityId: "identity-1", connectionId: "connection-1", accountType: "personal", refreshTokenCiphertext: "ciphertext", grantedScopes: scopes, status: "active", updatedAt: new Date("2026-01-01T00:00:00.000Z"), ...overrides });
 
 describe("Google API broker", () => {
+  let binding = account();
+  function setAccountFixture(row: ReturnType<typeof account>) {
+    binding = row;
+    mocks.findGoogleAccount.mockResolvedValue(row);
+  }
+
   beforeEach(() => {
     vi.stubGlobal("fetch", mocks.fetch);
-    mocks.findGoogleAccount.mockReset().mockResolvedValue(account());
+    mocks.findGoogleAccount.mockReset();
+    mocks.decrypt.mockClear();
+    setAccountFixture(account());
     mocks.markGoogleAccountRevoked.mockReset();
     mocks.fetch.mockReset();
     mocks.insertValues.mockReset().mockResolvedValue([]);
     mocks.returning.mockReset().mockResolvedValue([{ nonce: "capability-nonce" }]);
   });
 
+  const brokerCases = [
+    ["searchDocuments", ["doc", "exact", undefined]],
+    ["searchGmail", ["q", 5]],
+    ["getGmailMessage", ["m"]],
+    ["getGmailMessageMetadata", ["m"]],
+    ["listCalendarEvents", ["primary", undefined, undefined]],
+    ["getCalendarEvent", ["event", "primary"]],
+    ["getDocument", ["doc"]],
+    ["exportDocument", ["doc", "text/plain"]],
+    ["sendGmail", [{ to: "test@example.org", subject: "Subject", body: "Body" }]],
+    ["createCalendarEvent", [{ summary: "Meeting" }, "primary"]],
+    ["createDocument", ["Title"]],
+    ["insertDocumentText", ["doc", "text"]],
+  ] as const;
+
+  it.each(brokerCases)("requires a full binding before acquiring credentials for %s", async (method, args) => {
+    const original = account();
+    const replacement = { ...original, identityId: "B", connectionId: "new" };
+    // Invoke as an untyped caller to exercise runtime validation as well.
+    const call = (...extra: unknown[]) =>
+      Reflect.apply(googleBroker[method], googleBroker, ["user-1", "personal", ...args, ...extra]);
+    for (const extra of [[], [original.id], [{ id: original.id, identityId: original.identityId }]]) {
+      await expect(call(...extra)).rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
+    }
+    expect(mocks.findGoogleAccount).not.toHaveBeenCalled();
+    mocks.findGoogleAccount.mockResolvedValueOnce(original).mockResolvedValue(replacement);
+    await expect(call(original)).rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
+    expect(mocks.decrypt).not.toHaveBeenCalled();
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  });
+
+  it("blocks a reconnect between approval consumption and write token acquisition", async () => {
+    const expected = { id: "account-1", identityId: "identity-1", connectionId: "connection-1" };
+    const payload = { to: "friend@example.test", subject: "Test", body: "Test" };
+    setAccountFixture(account({ connectionId: "connection-2" }));
+    await expect(issueGoogleCapability("user-1", "personal", ["gmail.send"], 60,
+      { "gmail.send": JSON.stringify(payload) }, expected)).rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
+    mocks.findGoogleAccount.mockResolvedValueOnce(account());
+    await expect(googleBroker.sendGmail("user-1", "personal", payload, expected))
+      .rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  });
+
+  it("pins verified reads and metadata to the original connection and rejects legacy string IDs", async () => {
+    vi.stubEnv("GOOGLE_CAPABILITY_SECRET", "synthetic-test-only-32-character-secret");
+    const original = account({ id: "read-reconnect" });
+    mocks.findGoogleAccount.mockResolvedValue(original);
+    const token = await issueGoogleCapability("user-1", "personal", ["gmail.search"]);
+    const verified = await verifyGoogleCapability(token, "user-1", "personal", "gmail.search");
+    expect(verified).toEqual({ id: original.id, identityId: original.identityId, connectionId: original.connectionId });
+    setAccountFixture(account({ id: original.id, identityId: "B", connectionId: "new" }));
+    await expect(googleBroker.searchGmail("user-1", "personal", "test", 5, verified))
+      .rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
+    await expect(googleBroker.getGmailMessageMetadata("user-1", "personal", "m", verified))
+      .rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
+    await expect(googleBroker.searchGmail("user-1", "personal", "test", 5, original.id as never))
+      .rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    vi.unstubAllEnvs();
+  });
+
+  it.each(["before refresh", "during refresh"])("rejects a connection change %s on a read 401", async (phase) => {
+    const a = account({ id: "retry-" + phase });
+    const b = { ...a, identityId: "B", connectionId: "new" };
+    mocks.findGoogleAccount.mockResolvedValue(a);
+    mocks.fetch.mockResolvedValueOnce(Response.json({ access_token: "first" }))
+      .mockImplementationOnce(async () => {
+        if (phase === "before refresh") mocks.findGoogleAccount.mockResolvedValue(b);
+        return Response.json({}, { status: 401 });
+      }).mockImplementationOnce(async () => {
+        mocks.findGoogleAccount.mockResolvedValue(b);
+        return Response.json({ access_token: "second" });
+      });
+    await expect(googleBroker.getDocument("user-1", "personal", "doc", a))
+      .rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
+    expect(mocks.fetch).toHaveBeenCalledTimes(phase === "before refresh" ? 2 : 3);
+  });
+
+  it("preserves B's cached token when A's refresh succeeds late at the same timestamp", async () => {
+    const a = account({ id: "same-time-refresh" });
+    const b = { ...a, identityId: "B", connectionId: "new" };
+    const delayed = Promise.withResolvers<Response>();
+    const started = Promise.withResolvers<void>();
+    setAccountFixture(a);
+    mocks.fetch.mockImplementationOnce(() => {
+      started.resolve();
+      return delayed.promise;
+    }).mockResolvedValueOnce(Response.json({ access_token: "token-B" }))
+      .mockResolvedValueOnce(Response.json({})).mockResolvedValueOnce(Response.json({}));
+    const old = googleBroker.getDocument("user-1", "personal", "doc", a);
+    await started.promise;
+    setAccountFixture(b);
+    await googleBroker.getDocument("user-1", "personal", "doc", b);
+    delayed.resolve(Response.json({ access_token: "late-A" }));
+    await expect(old).rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
+    await googleBroker.getDocument("user-1", "personal", "doc", b);
+    expect(mocks.fetch).toHaveBeenCalledTimes(4);
+    for (const [, init] of mocks.fetch.mock.calls.slice(2)) {
+      expect(init.headers.Authorization).toBe("Bearer token-B");
+    }
+  });
+
+  it("does not revoke B or evict its token when A's delayed refresh fails", async () => {
+    const a = account({ id: "stale-grant" });
+    const b = { ...a, identityId: "B", connectionId: "new" };
+    let current = a;
+    mocks.findGoogleAccount.mockImplementation(async () => current);
+    mocks.markGoogleAccountRevoked.mockImplementation(async (_user, _label, id, connectionId) => {
+      if (id === current.id && connectionId === current.connectionId) current.status = "revoked";
+    });
+    let finish!: (response: Response) => void;
+    const delayed = new Promise<Response>((resolve) => { finish = resolve; });
+    mocks.fetch.mockReturnValueOnce(delayed)
+      .mockResolvedValueOnce(Response.json({ access_token: "B-token", expires_in: 3600 }))
+      .mockResolvedValueOnce(Response.json({})).mockResolvedValueOnce(Response.json({}));
+    const oldRead = googleBroker.getDocument("user-1", "personal", "doc", a);
+    await vi.waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(1));
+    current = b;
+    await googleBroker.getDocument("user-1", "personal", "doc", b);
+    finish(Response.json({ error: "invalid_grant" }, { status: 400 }));
+    await expect(oldRead).rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
+    expect(mocks.markGoogleAccountRevoked).toHaveBeenCalledWith("user-1", "personal", a.id, a.connectionId);
+    expect(current.status).toBe("active");
+    await googleBroker.getDocument("user-1", "personal", "doc", b);
+    expect(mocks.fetch).toHaveBeenCalledTimes(4);
+    expect(lastFetchCall()[1].headers.Authorization).toBe("Bearer B-token");
+  });
+
   it("rejects missing scopes before requesting credentials", async () => {
-    mocks.findGoogleAccount.mockResolvedValue(account({ grantedScopes: [] }));
-    await expect(googleReadBroker.searchGmail("user-1", "personal", "hello")).rejects.toMatchObject({ code: "SCOPE_REQUIRED" });
+    setAccountFixture(account({ grantedScopes: [] }));
+    await expect(googleReadBroker.searchGmail("user-1", "personal", "hello", undefined, binding)).rejects.toMatchObject({ code: "SCOPE_REQUIRED" });
     expect(mocks.fetch).not.toHaveBeenCalled();
   });
 
   it("refreshes once and reuses the access token for subsequent reads", async () => {
     mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ access_token: "access-secret", expires_in: 3600 }), { status: 200 }));
     mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
-    await googleReadBroker.searchGmail("user-1", "personal", "hello");
+    await googleReadBroker.searchGmail("user-1", "personal", "hello", undefined, binding);
     mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
-    await googleReadBroker.searchGmail("user-1", "personal", "world");
+    await googleReadBroker.searchGmail("user-1", "personal", "world", undefined, binding);
     expect(mocks.fetch).toHaveBeenCalledTimes(3);
     expect(mocks.fetch.mock.calls[1][1].headers.Authorization).toBe("Bearer access-secret");
   });
@@ -53,18 +189,18 @@ describe("Google API broker", () => {
     const random = vi.spyOn(Math, "random").mockReturnValue(0);
 
     try {
-      mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-observability-retry" }));
+      setAccountFixture(account({ id: "account-observability-retry" }));
       mocks.fetch
         .mockResolvedValueOnce(makeToken())
         .mockResolvedValueOnce(new Response("private response body", { status: 429 }))
         .mockResolvedValueOnce(Response.json({ messages: [] }));
-      await googleBroker.searchGmail("synthetic-user-id", "personal", "synthetic private subject");
+      await googleBroker.searchGmail("synthetic-user-id", "personal", "synthetic private subject", undefined, binding);
 
-      mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-observability-failure" }));
+      setAccountFixture(account({ id: "account-observability-failure" }));
       mocks.fetch.mockReset()
         .mockResolvedValueOnce(makeToken())
         .mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: "private response body" } }), { status: 403 }));
-      await googleBroker.searchGmail("synthetic-user-id", "personal", "synthetic private subject").catch((failure: unknown) => failure);
+      await googleBroker.searchGmail("synthetic-user-id", "personal", "synthetic private subject", undefined, binding).catch((failure: unknown) => failure);
 
       const retries = warn.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
       const failures = error.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
@@ -92,15 +228,15 @@ describe("Google API broker", () => {
   });
 
   it("marks an invalid grant revoked and returns a sanitized reconnect error", async () => {
-    mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-invalid-grant" }));
+    setAccountFixture(account({ id: "account-invalid-grant" }));
     mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ error: "invalid_grant", error_description: "private upstream detail" }), { status: 400 }));
-    await expect(googleReadBroker.searchGmail("user-1", "personal", "hello")).rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
-    expect(mocks.markGoogleAccountRevoked).toHaveBeenCalledWith("user-1", "personal", "account-invalid-grant");
+    await expect(googleReadBroker.searchGmail("user-1", "personal", "hello", undefined, binding)).rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
+    expect(mocks.markGoogleAccountRevoked).toHaveBeenCalledWith("user-1", "personal", "account-invalid-grant", "connection-1");
   });
 
   it("rejects revoked accounts", async () => {
-    mocks.findGoogleAccount.mockResolvedValue(account({ status: "revoked" }));
-    await expect(googleReadBroker.searchGmail("user-1", "personal", "hello")).rejects.toBeInstanceOf(GoogleAuthorizationError);
+    setAccountFixture(account({ status: "revoked" }));
+    await expect(googleReadBroker.searchGmail("user-1", "personal", "hello", undefined, binding)).rejects.toBeInstanceOf(GoogleAuthorizationError);
   });
 
   it("rejects missing or malformed credentials before resolving an account", async () => {
@@ -121,10 +257,10 @@ describe("Google API broker", () => {
     vi.setSystemTime(new Date("2026-01-02T00:00:00Z"));
     process.env.GOOGLE_CAPABILITY_SECRET = "a-test-secret-that-is-at-least-32-characters-long";
     const token = await issueGoogleCapability("user-1", "personal", ["gmail.search"], 1);
-    mocks.findGoogleAccount.mockResolvedValue(account({ id: "replacement-account" }));
+    setAccountFixture(account({ id: "replacement-account" }));
     await expect(verifyGoogleCapability(token, "user-1", "personal", "gmail.search")).rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
-    mocks.findGoogleAccount.mockResolvedValue(account());
-    await expect(verifyGoogleCapability(token, "user-1", "personal", "gmail.search")).resolves.toEqual({ accountId: "account-1" });
+    setAccountFixture(account());
+    await expect(verifyGoogleCapability(token, "user-1", "personal", "gmail.search")).resolves.toEqual({ id: "account-1", identityId: "identity-1", connectionId: "connection-1" });
     mocks.returning.mockResolvedValueOnce([]);
     await expect(verifyGoogleCapability(token, "user-1", "personal", "gmail.search")).rejects.toMatchObject({ code: "INVALID_REQUEST" });
     await expect(verifyGoogleCapability(token, "user-2", "personal", "gmail.search")).rejects.toMatchObject({ code: "INVALID_REQUEST" });
@@ -137,17 +273,20 @@ describe("Google API broker", () => {
   it("requires a one time write grant bound to the exact payload", async () => {
     process.env.GOOGLE_CAPABILITY_SECRET = "a-test-secret-that-is-at-least-32-characters-long";
     const payload = { to: "person@example.com", subject: "Hello", body: "Approved text" };
-    const token = await issueGoogleCapability("user-1", "personal", ["gmail.send"], 60, { "gmail.send": JSON.stringify(payload) });
+    const grant = { "gmail.send": JSON.stringify(payload) };
+    await expect(issueGoogleCapability("user-1", "personal", ["gmail.send"], 60, grant))
+      .rejects.toMatchObject({ code: "CONFIRMATION_REQUIRED" });
+    const token = await issueGoogleCapability("user-1", "personal", ["gmail.send"], 60, grant, binding);
     await expect(verifyGoogleCapability(token, "user-1", "personal", "gmail.send", { ...payload, body: "changed" })).rejects.toMatchObject({ code: "CONFIRMATION_REQUIRED" });
-    await expect(verifyGoogleCapability(token, "user-1", "personal", "gmail.send", payload)).resolves.toEqual({ accountId: "account-1" });
+    await expect(verifyGoogleCapability(token, "user-1", "personal", "gmail.send", payload)).resolves.toEqual({ id: "account-1", identityId: "identity-1", connectionId: "connection-1" });
     mocks.returning.mockResolvedValueOnce([]);
     await expect(verifyGoogleCapability(token, "user-1", "personal", "gmail.send", payload)).rejects.toMatchObject({ code: "CONFIRMATION_REQUIRED" });
   });
 
   it("rejects issuing a confirmed capability after the selected account was replaced", async () => {
     process.env.GOOGLE_CAPABILITY_SECRET = "a-test-secret-that-is-at-least-32-characters-long";
-    mocks.findGoogleAccount.mockResolvedValue(account({ id: "replacement-account" }));
-    await expect(issueGoogleCapability("user-1", "personal", ["gmail.send"], 300, { "gmail.send": "{}" }, "original-account"))
+    setAccountFixture(account({ id: "replacement-account" }));
+    await expect(issueGoogleCapability("user-1", "personal", ["gmail.send"], 300, { "gmail.send": "{}" }, account({ id: "original-account" })))
       .rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
     expect(mocks.insertValues).not.toHaveBeenCalled();
   });
@@ -155,11 +294,11 @@ describe("Google API broker", () => {
   it("invalidates execution and proposal capabilities when an account row is replaced in place", async () => {
     process.env.GOOGLE_CAPABILITY_SECRET = "a-test-secret-that-is-at-least-32-characters-long";
     const originalVersion = new Date("2026-01-01T00:00:00.000Z");
-    mocks.findGoogleAccount.mockResolvedValue(account({ id: "same-account-id", updatedAt: originalVersion }));
+    setAccountFixture(account({ id: "same-account-id", updatedAt: originalVersion }));
     const executionToken = await issueGoogleCapability("user-1", "personal", ["gmail.search"]);
     const proposalToken = await issueGoogleProposalCapability("user-1", "personal", "gmail.send", "conversation-1");
 
-    mocks.findGoogleAccount.mockResolvedValue(account({ id: "same-account-id", identityId: "replacement-identity", updatedAt: originalVersion }));
+    setAccountFixture(account({ id: "same-account-id", identityId: "replacement-identity", updatedAt: originalVersion }));
     await expect(verifyGoogleCapability(executionToken, "user-1", "personal", "gmail.search"))
       .rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
     await expect(verifyGoogleProposalCapability(proposalToken, "gmail.send"))
@@ -167,8 +306,8 @@ describe("Google API broker", () => {
   });
 
   it("rejects execution for a confirmed write when the selected account was replaced", async () => {
-    mocks.findGoogleAccount.mockResolvedValue(account({ id: "replacement-account" }));
-    await expect(googleReadBroker.sendGmail("user-1", "personal", { to: "a@example.com", subject: "Hi", body: "Approved" }, "original-account"))
+    setAccountFixture(account({ id: "replacement-account" }));
+    await expect(googleReadBroker.sendGmail("user-1", "personal", { to: "a@example.com", subject: "Hi", body: "Approved" }, account({ id: "original-account" })))
       .rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
     expect(mocks.fetch).not.toHaveBeenCalled();
   });
@@ -182,14 +321,14 @@ describe("Google API broker", () => {
   it("keeps docs.search read-only and binds its capability to the expected account", async () => {
     process.env.GOOGLE_CAPABILITY_SECRET = "a-test-secret-that-is-at-least-32-characters-long";
     const token = await issueGoogleCapability("user-1", "personal", ["docs.search"]);
-    await expect(verifyGoogleCapability(token, "user-1", "personal", "docs.search")).resolves.toEqual({ accountId: "account-1" });
+    await expect(verifyGoogleCapability(token, "user-1", "personal", "docs.search")).resolves.toEqual({ id: "account-1", identityId: "identity-1", connectionId: "connection-1" });
     await expect(verifyGoogleCapability(token, "user-1", "personal", "docs.insert", { documentId: "DOC1", text: "change" }))
       .rejects.toMatchObject({ code: "CONFIRMATION_REQUIRED" });
   });
   it("builds docs.get using docs.googleapis.com, not www.googleapis.com", async () => {
     mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ access_token: "access-secret", expires_in: 3600 }), { status: 200 }));
     mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ documentId: "DOC1", title: "Test Doc", revisionId: "rev1" }), { status: 200 }));
-    await googleReadBroker.getDocument("user-1", "personal", "DOC1");
+    await googleReadBroker.getDocument("user-1", "personal", "DOC1", binding);
     const apiCall = lastFetchCall();
     expect(String(apiCall[0])).toMatch(/^https:\/\/docs\.googleapis\.com\/v1\/documents\/DOC1/);
     expect(String(apiCall[0])).not.toContain("www.googleapis.com");
@@ -198,7 +337,7 @@ describe("Google API broker", () => {
   it("builds docs.create using docs.googleapis.com, not www.googleapis.com", async () => {
     mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ access_token: "access-secret", expires_in: 3600 }), { status: 200 }));
     mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ documentId: "NEWDOC1", title: "My Doc" }), { status: 200 }));
-    await googleReadBroker.createDocument("user-1", "personal", "My Doc");
+    await googleReadBroker.createDocument("user-1", "personal", "My Doc", binding);
     const apiCall = lastFetchCall();
     expect(String(apiCall[0])).toMatch(/^https:\/\/docs\.googleapis\.com\/v1\/documents$/);
     expect(String(apiCall[0])).not.toContain("www.googleapis.com");
@@ -207,7 +346,7 @@ describe("Google API broker", () => {
   it("keeps docs.export using www.googleapis.com (Drive API, not Docs API)", async () => {
     mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ access_token: "access-secret", expires_in: 3600 }), { status: 200 }));
     mocks.fetch.mockResolvedValueOnce(new Response("document plain text", { status: 200 }));
-    await googleReadBroker.exportDocument("user-1", "personal", "DOC1", "text/plain");
+    await googleReadBroker.exportDocument("user-1", "personal", "DOC1", "text/plain", binding);
     const apiCall = lastFetchCall();
     expect(String(apiCall[0])).toMatch(/^https:\/\/www\.googleapis\.com\/drive\/v3\/files\/DOC1\/export/);
     expect(String(apiCall[0])).not.toContain("docs.googleapis.com");
@@ -216,7 +355,7 @@ describe("Google API broker", () => {
   it("searches exact Google Doc names with scoped fields, page size, and escaping", async () => {
     mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ access_token: "access-secret", expires_in: 3600 }), { status: 200 }));
     mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ files: [{ id: "DOC1" }] }), { status: 200 }));
-    await googleBroker.searchDocuments("user-1", "personal", "O'\u0027Reilly \\\\ notes", "exact", "next", "account-1");
+    await googleBroker.searchDocuments("user-1", "personal", "O'\u0027Reilly \\\\ notes", "exact", "next", account());
     const url = new URL(String(lastFetchCall()[0]));
     expect(url.origin + url.pathname).toBe("https://www.googleapis.com/drive/v3/files");
     expect(url.searchParams.get("q")).toContain("mimeType = 'application/vnd.google-apps.document' and trashed = false");
@@ -229,15 +368,15 @@ describe("Google API broker", () => {
   it("uses partial name match and requires persisted drive.readonly", async () => {
     mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ access_token: "access-secret", expires_in: 3600 }), { status: 200 }));
     mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ files: [] }), { status: 200 }));
-    await googleBroker.searchDocuments("user-1", "personal", "budget", "partial");
+    await googleBroker.searchDocuments("user-1", "personal", "budget", "partial", undefined, binding);
     expect(new URL(String(lastFetchCall()[0])).searchParams.get("q")).toContain("name contains 'budget'");
-    mocks.findGoogleAccount.mockResolvedValue(account({ grantedScopes: scopes.filter((scope) => !scope.endsWith("drive.readonly")) }));
-    await expect(googleBroker.searchDocuments("user-1", "personal", "budget")).rejects.toMatchObject({ code: "SCOPE_REQUIRED" });
+    setAccountFixture(account({ grantedScopes: scopes.filter((scope) => !scope.endsWith("drive.readonly")) }));
+    await expect(googleBroker.searchDocuments("user-1", "personal", "budget", undefined, undefined, binding)).rejects.toMatchObject({ code: "SCOPE_REQUIRED" });
   });
 
   it("does not search through a replacement Google account", async () => {
-    mocks.findGoogleAccount.mockResolvedValue(account({ id: "other-account" }));
-    await expect(googleBroker.searchDocuments("user-1", "personal", "budget", "exact", undefined, "account-1"))
+    setAccountFixture(account({ id: "other-account" }));
+    await expect(googleBroker.searchDocuments("user-1", "personal", "budget", "exact", undefined, account()))
       .rejects.toMatchObject({ code: "RECONNECT_REQUIRED" });
     expect(mocks.fetch).not.toHaveBeenCalled();
   });
@@ -258,7 +397,7 @@ describe("Google API broker", () => {
         to: "alice@example.com",
         subject: "Meeting Tomorrow",
         body: "Hello Alice,\r\nLooking forward to catching up.",
-      });
+      }, binding);
 
       expect(result).toEqual({ id: "msg-123" });
       const apiCall = lastFetchCall();
@@ -300,7 +439,7 @@ describe("Google API broker", () => {
           to,
           subject: "Normal Subject",
           body: "Normal Body",
-        }).catch((e: unknown) => e);
+        }, binding).catch((e: unknown) => e);
         expect(err, `expected GoogleInputValidationError for to=${JSON.stringify(to)}`).toBeInstanceOf(GoogleInputValidationError);
         expect((err as GoogleInputValidationError).code).toBe("INVALID_INPUT");
       }
@@ -327,7 +466,7 @@ describe("Google API broker", () => {
           to: "victim@example.com",
           subject,
           body: "Normal Body",
-        }).catch((e: unknown) => e);
+        }, binding).catch((e: unknown) => e);
         expect(err, `expected GoogleInputValidationError for subject=${JSON.stringify(subject)}`).toBeInstanceOf(GoogleInputValidationError);
         expect((err as GoogleInputValidationError).code).toBe("INVALID_INPUT");
       }
@@ -360,7 +499,7 @@ describe("Google API broker", () => {
           to,
           subject: "Normal Subject",
           body: "Normal Body",
-        }).catch((e: unknown) => e);
+        }, binding).catch((e: unknown) => e);
         expect(err, `expected GoogleInputValidationError for to=${JSON.stringify(to)}`).toBeInstanceOf(GoogleInputValidationError);
         expect((err as GoogleInputValidationError).code).toBe("INVALID_INPUT");
       }
@@ -382,7 +521,7 @@ describe("Google API broker", () => {
             to,
             subject: "Valid Recipient Test",
             body: "Body",
-          })
+          }, binding)
         ).resolves.toEqual({ id: "msg-123" });
       }
     });
@@ -451,7 +590,7 @@ describe("Google API broker", () => {
         to: "recipient@example.com",
         subject: "こんにちは世界",
         body: "Unicode test body",
-      });
+      }, binding);
       const mime = Buffer.from(JSON.parse(lastFetchCall()[1].body).raw, "base64url").toString("utf-8");
       const match = mime.match(/Subject: (=\?UTF-8\?B\?[^\r]+?)(?:\r\n)/);
       expect(match).not.toBeNull();
@@ -465,7 +604,7 @@ describe("Google API broker", () => {
 
     it("correctly encodes a mixed ASCII+Unicode subject via sendGmail and round-trips", async () => {
       const subject = "Café au lait & Crème brûlée";
-      await googleBroker.sendGmail("user-1", "personal", { to: "r@example.com", subject, body: "b" });
+      await googleBroker.sendGmail("user-1", "personal", { to: "r@example.com", subject, body: "b" }, binding);
       const mime = Buffer.from(JSON.parse(lastFetchCall()[1].body).raw, "base64url").toString("utf-8");
       const match = mime.match(/Subject: (=\?UTF-8\?B\?[A-Za-z0-9+/]+=*\?=)/);
       expect(match).not.toBeNull();
@@ -480,7 +619,7 @@ describe("Google API broker", () => {
         to: "Jürgen <jurgen@example.com>",
         subject: "Hello",
         body: "Body",
-      });
+      }, binding);
       const mime = Buffer.from(JSON.parse(lastFetchCall()[1].body).raw, "base64url").toString("utf-8");
       // Display name must be encoded; raw 'ü' must NOT appear in To header
       const toLine = mime.split("\r\n").find((l) => l.startsWith("To:"))!;
@@ -494,7 +633,7 @@ describe("Google API broker", () => {
         to: "\"Jürgen, Jr.\" <jurgen@example.com>",
         subject: "Hello",
         body: "Body",
-      });
+      }, binding);
       const mime = Buffer.from(JSON.parse(lastFetchCall()[1].body).raw, "base64url").toString("utf-8");
       const toLine = mime.split("\r\n").find((l) => l.startsWith("To:"))!;
       expect(toLine).not.toContain("ü");
@@ -506,7 +645,7 @@ describe("Google API broker", () => {
         to: "Alice Smith <alice@example.com>",
         subject: "Hello",
         body: "Body",
-      });
+      }, binding);
       const mime = Buffer.from(JSON.parse(lastFetchCall()[1].body).raw, "base64url").toString("utf-8");
       const toLine = mime.split("\r\n").find((l) => l.startsWith("To:"))!;
       expect(toLine).toContain("Alice Smith <alice@example.com>");
@@ -521,7 +660,7 @@ describe("Google API broker", () => {
       ];
       for (const to of validCases) {
         await expect(
-          googleBroker.sendGmail("user-1", "personal", { to, subject: "Test", body: "Body" })
+          googleBroker.sendGmail("user-1", "personal", { to, subject: "Test", body: "Body" }, binding)
         ).resolves.toEqual({ id: "msg-123" });
       }
     });
@@ -532,7 +671,7 @@ describe("Google API broker", () => {
         "\"dangling\\ <user@example.com>",             // trailing backslash (closes quote early or malformed)
       ];
       for (const to of invalidCases) {
-        const err = await googleBroker.sendGmail("user-1", "personal", { to, subject: "Test", body: "Body" })
+        const err = await googleBroker.sendGmail("user-1", "personal", { to, subject: "Test", body: "Body" }, binding)
           .catch((e: unknown) => e);
         expect(err, `expected GoogleInputValidationError for: ${to}`).toBeInstanceOf(GoogleInputValidationError);
         expect((err as GoogleInputValidationError).code).toBe("INVALID_INPUT");
@@ -583,12 +722,12 @@ describe("Google API broker", () => {
       { status: 403, category: "UPSTREAM_PERMISSION", retryable: false, body: { error: { message: "secret upstream 403 detail" } } },
       { status: 404, category: "NOT_FOUND", retryable: false, body: { error: { message: "secret upstream 404 detail" } } },
     ] as const)("classifies HTTP $status (non-retryable) read errors into GoogleApiError without exposing upstream bodies", async ({ status, category, retryable, body }) => {
-      mocks.findGoogleAccount.mockResolvedValue(account({ id: `account-read-${status}` }));
+      setAccountFixture(account({ id: `account-read-${status}` }));
       mocks.fetch
         .mockResolvedValueOnce(tokenOk())
         .mockResolvedValueOnce(new Response(JSON.stringify(body), { status }));
 
-      const err = await googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
+      const err = await googleBroker.searchGmail("user-1", "personal", "hello", undefined, binding).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(GoogleApiError);
       expect(err).not.toBeInstanceOf(GoogleAuthorizationError);
       const apiErr = err as GoogleApiError;
@@ -608,7 +747,7 @@ describe("Google API broker", () => {
       vi.useFakeTimers();
       vi.spyOn(Math, "random").mockReturnValue(0); // zero jitter → zero backoff delay
       try {
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: `account-read-retry-${status}` }));
+        setAccountFixture(account({ id: `account-read-retry-${status}` }));
         const errResponse = () => new Response(JSON.stringify(body), { status, headers: "headers" in rest ? rest.headers : undefined });
         // 1 token + 3 error responses (exhausts maxAttempts=3 for reads)
         mocks.fetch
@@ -617,7 +756,7 @@ describe("Google API broker", () => {
           .mockResolvedValueOnce(errResponse())
           .mockResolvedValueOnce(errResponse());
 
-        const promise = googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
+        const promise = googleBroker.searchGmail("user-1", "personal", "hello", undefined, binding).catch((e: unknown) => e);
         // Advance timers past maximum possible Retry-After delay (3,600,000ms) to cover all retries
         await vi.advanceTimersByTimeAsync(3_600_001 * 3);
         const err = await promise;
@@ -640,14 +779,14 @@ describe("Google API broker", () => {
     }, 10_000);
 
     it("classifies HTTP 401 read errors: evicts token, refreshes, retries once, then throws UPSTREAM_AUTH on second 401", async () => {
-      mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-read-401" }));
+      setAccountFixture(account({ id: "account-read-401" }));
       mocks.fetch
         .mockResolvedValueOnce(tokenOk())          // initial token fetch
         .mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: "secret 401" } }), { status: 401 }))  // attempt 1 → 401
         .mockResolvedValueOnce(tokenOk())          // token refresh after eviction
         .mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: "secret 401 again" } }), { status: 401 })); // attempt 2 → 401 again → throw
 
-      const err = await googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
+      const err = await googleBroker.searchGmail("user-1", "personal", "hello", undefined, binding).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(GoogleApiError);
       expect(err).not.toBeInstanceOf(GoogleAuthorizationError);
       const apiErr = err as GoogleApiError;
@@ -663,7 +802,7 @@ describe("Google API broker", () => {
       vi.useFakeTimers();
       vi.spyOn(Math, "random").mockReturnValue(0); // zero jitter
       try {
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-net-invalid" }));
+        setAccountFixture(account({ id: "account-net-invalid" }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           // 3 network failures exhaust maxAttempts=3 for reads (backoff is 0 due to Math.random=0)
@@ -671,7 +810,7 @@ describe("Google API broker", () => {
           .mockRejectedValueOnce(new TypeError("fetch failed: ECONNRESET"))
           .mockRejectedValueOnce(new TypeError("fetch failed: ECONNRESET"));
 
-        const netPromise = googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
+        const netPromise = googleBroker.searchGmail("user-1", "personal", "hello", undefined, binding).catch((e: unknown) => e);
         // Advance timers to settle zero-delay backoff sleeps between retries
         await vi.advanceTimersByTimeAsync(10);
         const netErr = await netPromise;
@@ -681,7 +820,7 @@ describe("Google API broker", () => {
         expect((netErr as GoogleApiError).mayHaveExecuted).toBe(false);
 
         mocks.fetch.mockResolvedValueOnce(new Response("<html>not json</html>", { status: 200 }));
-        const invalidErr = await googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
+        const invalidErr = await googleBroker.searchGmail("user-1", "personal", "hello", undefined, binding).catch((e: unknown) => e);
         expect(invalidErr).toBeInstanceOf(GoogleApiError);
         expect((invalidErr as GoogleApiError).category).toBe("INVALID_RESPONSE");
         expect((invalidErr as GoogleApiError).status).toBe(200);
@@ -696,12 +835,12 @@ describe("Google API broker", () => {
       vi.useFakeTimers();
       vi.spyOn(Math, "random").mockReturnValue(0); // zero jitter so backoff sleeps are 0ms
       try {
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-timeout-token" }));
+        setAccountFixture(account({ id: "account-timeout-token" }));
         mocks.fetch.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
           init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
         }));
 
-        const tokenPromise = googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
+        const tokenPromise = googleBroker.searchGmail("user-1", "personal", "hello", undefined, binding).catch((e: unknown) => e);
         await vi.advanceTimersByTimeAsync(GOOGLE_API_TIMEOUTS.tokenMs + 1);
         const tokenErr = await tokenPromise;
         expect(tokenErr).toBeInstanceOf(GoogleApiError);
@@ -714,12 +853,12 @@ describe("Google API broker", () => {
         const hangingFetch = (_url: unknown, init: { signal?: AbortSignal } | undefined) => new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
         });
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-timeout-read" }));
+        setAccountFixture(account({ id: "account-timeout-read" }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           .mockImplementation(hangingFetch);
 
-        const readPromise = googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
+        const readPromise = googleBroker.searchGmail("user-1", "personal", "hello", undefined, binding).catch((e: unknown) => e);
         // Advance enough for all 3 timeout+backoff cycles (readMs + small buffer for 0ms backoffs)
         await vi.advanceTimersByTimeAsync((GOOGLE_API_TIMEOUTS.readMs + 1) * 3 + 100);
         const readErr = await readPromise;
@@ -734,7 +873,7 @@ describe("Google API broker", () => {
     });
 
     it("propagates caller cancellation signals to fetch and cleans up abort listeners", async () => {
-      mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-cancel-signal" }));
+      setAccountFixture(account({ id: "account-cancel-signal" }));
       const caller = new AbortController();
       const removeSpy = vi.spyOn(caller.signal, "removeEventListener");
 
@@ -744,7 +883,7 @@ describe("Google API broker", () => {
           init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
         }));
 
-      const promise = googleBroker.searchGmail("user-1", "personal", "hello", 10, undefined, caller.signal).catch((e: unknown) => e);
+      const promise = googleBroker.searchGmail("user-1", "personal", "hello", 10, binding, caller.signal).catch((e: unknown) => e);
       await vi.waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(2));
       caller.abort();
       const err = await promise;
@@ -756,16 +895,16 @@ describe("Google API broker", () => {
 
     it("never automatically retries write operations and sets mayHaveExecuted accurately", async () => {
       const writeOps = [
-        { name: "gmail.send", run: () => googleBroker.sendGmail("user-1", "personal", { to: "a@example.com", subject: "Hi", body: "Body" }) },
-        { name: "calendar.create", run: () => googleBroker.createCalendarEvent("user-1", "personal", { summary: "Sync" }) },
-        { name: "docs.create", run: () => googleBroker.createDocument("user-1", "personal", "Notes") },
-        { name: "docs.insert", run: () => googleBroker.insertDocumentText("user-1", "personal", "doc-1", "Hello") },
+        { name: "gmail.send", run: () => googleBroker.sendGmail("user-1", "personal", { to: "a@example.com", subject: "Hi", body: "Body" }, binding) },
+        { name: "calendar.create", run: () => googleBroker.createCalendarEvent("user-1", "personal", { summary: "Sync" }, undefined, binding) },
+        { name: "docs.create", run: () => googleBroker.createDocument("user-1", "personal", "Notes", binding) },
+        { name: "docs.insert", run: () => googleBroker.insertDocumentText("user-1", "personal", "doc-1", "Hello", binding) },
       ] as const;
 
       for (const op of writeOps) {
         // 503 -> mayHaveExecuted: true, retryable: false, fetch called once for token + once for write
         mocks.fetch.mockReset();
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: `account-write-503-${op.name}` }));
+        setAccountFixture(account({ id: `account-write-503-${op.name}` }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           .mockResolvedValueOnce(new Response("unavailable", { status: 503 }));
@@ -778,7 +917,7 @@ describe("Google API broker", () => {
 
         // 429 -> definitive rejection: mayHaveExecuted: false, retryable: false, never retried
         mocks.fetch.mockReset();
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: `account-write-429-${op.name}` }));
+        setAccountFixture(account({ id: `account-write-429-${op.name}` }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           .mockResolvedValueOnce(new Response("rate limit", { status: 429, headers: { "Retry-After": "10" } }));
@@ -794,14 +933,14 @@ describe("Google API broker", () => {
     it("marks timed-out writes as mayHaveExecuted: true and never retries them", async () => {
       vi.useFakeTimers();
       try {
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-write-timeout" }));
+        setAccountFixture(account({ id: "account-write-timeout" }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           .mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
             init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
           }));
 
-        const promise = googleBroker.sendGmail("user-1", "personal", { to: "a@example.com", subject: "Hi", body: "Body" }).catch((e: unknown) => e);
+        const promise = googleBroker.sendGmail("user-1", "personal", { to: "a@example.com", subject: "Hi", body: "Body" }, binding).catch((e: unknown) => e);
         await vi.advanceTimersByTimeAsync(GOOGLE_API_TIMEOUTS.writeMs + 1);
         const err = await promise;
         expect(err).toBeInstanceOf(GoogleApiError);
@@ -816,15 +955,15 @@ describe("Google API broker", () => {
 
     it("marks NETWORK_ERROR on write operations as mayHaveExecuted: true and never retries them", async () => {
       const writeOps = [
-        { name: "gmail.send", run: () => googleBroker.sendGmail("user-1", "personal", { to: "a@example.com", subject: "Hi", body: "Body" }) },
-        { name: "calendar.create", run: () => googleBroker.createCalendarEvent("user-1", "personal", { summary: "Sync" }) },
-        { name: "docs.create", run: () => googleBroker.createDocument("user-1", "personal", "Notes") },
-        { name: "docs.insert", run: () => googleBroker.insertDocumentText("user-1", "personal", "doc-1", "Hello") },
+        { name: "gmail.send", run: () => googleBroker.sendGmail("user-1", "personal", { to: "a@example.com", subject: "Hi", body: "Body" }, binding) },
+        { name: "calendar.create", run: () => googleBroker.createCalendarEvent("user-1", "personal", { summary: "Sync" }, undefined, binding) },
+        { name: "docs.create", run: () => googleBroker.createDocument("user-1", "personal", "Notes", binding) },
+        { name: "docs.insert", run: () => googleBroker.insertDocumentText("user-1", "personal", "doc-1", "Hello", binding) },
       ] as const;
 
       for (const op of writeOps) {
         mocks.fetch.mockReset();
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: `account-write-net-${op.name}` }));
+        setAccountFixture(account({ id: `account-write-net-${op.name}` }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           .mockRejectedValueOnce(new TypeError("Failed to fetch"));
@@ -840,15 +979,15 @@ describe("Google API broker", () => {
 
     it("marks INVALID_RESPONSE on write operations as mayHaveExecuted: true when execution is ambiguous", async () => {
       const writeOps = [
-        { name: "gmail.send", run: () => googleBroker.sendGmail("user-1", "personal", { to: "a@example.com", subject: "Hi", body: "Body" }) },
-        { name: "calendar.create", run: () => googleBroker.createCalendarEvent("user-1", "personal", { summary: "Sync" }) },
-        { name: "docs.create", run: () => googleBroker.createDocument("user-1", "personal", "Notes") },
-        { name: "docs.insert", run: () => googleBroker.insertDocumentText("user-1", "personal", "doc-1", "Hello") },
+        { name: "gmail.send", run: () => googleBroker.sendGmail("user-1", "personal", { to: "a@example.com", subject: "Hi", body: "Body" }, binding) },
+        { name: "calendar.create", run: () => googleBroker.createCalendarEvent("user-1", "personal", { summary: "Sync" }, undefined, binding) },
+        { name: "docs.create", run: () => googleBroker.createDocument("user-1", "personal", "Notes", binding) },
+        { name: "docs.insert", run: () => googleBroker.insertDocumentText("user-1", "personal", "doc-1", "Hello", binding) },
       ] as const;
 
       for (const op of writeOps) {
         mocks.fetch.mockReset();
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: `account-write-invalid-${op.name}` }));
+        setAccountFixture(account({ id: `account-write-invalid-${op.name}` }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           .mockResolvedValueOnce(new Response("not-valid-json", { status: 200 }));
@@ -869,24 +1008,24 @@ describe("Google API broker", () => {
         vi.setSystemTime(new Date("2026-11-29T12:00:00.000Z"));
 
         // Future HTTP-date (+45 seconds): retryAfterFloor=45_000 > 25_000 budget → throws immediately
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-retry-date-future" }));
+        setAccountFixture(account({ id: "account-retry-date-future" }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           .mockResolvedValueOnce(new Response("rate limit", { status: 429, headers: { "Retry-After": "Sun, 29 Nov 2026 12:00:45 GMT" } }));
-        const futureErr = await googleBroker.searchGmail("user-1", "personal", "q").catch((e: unknown) => e);
+        const futureErr = await googleBroker.searchGmail("user-1", "personal", "q", undefined, binding).catch((e: unknown) => e);
         expect(futureErr).toBeInstanceOf(GoogleApiError);
         expect((futureErr as GoogleApiError).category).toBe("RATE_LIMITED");
         expect((futureErr as GoogleApiError).retryAfterMs).toBe(45_000);
 
         // Past HTTP-date clamps to 0: retryAfterMs=0, delay=0 → retries fire immediately
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-retry-date-past" }));
+        setAccountFixture(account({ id: "account-retry-date-past" }));
         const pastResponse = () => new Response("rate limit", { status: 429, headers: { "Retry-After": "Sun, 29 Nov 2026 11:59:00 GMT" } });
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           .mockResolvedValueOnce(pastResponse())
           .mockResolvedValueOnce(pastResponse())
           .mockResolvedValueOnce(pastResponse()); // 3 attempts (exhausts retries)
-        const pastPromise = googleBroker.searchGmail("user-1", "personal", "q").catch((e: unknown) => e);
+        const pastPromise = googleBroker.searchGmail("user-1", "personal", "q", undefined, binding).catch((e: unknown) => e);
         // Advance to allow zero-delay backoff sleeps to settle
         await vi.advanceTimersByTimeAsync(10);
         const pastErr = await pastPromise;
@@ -894,11 +1033,11 @@ describe("Google API broker", () => {
         expect((pastErr as GoogleApiError).retryAfterMs).toBe(0);
 
         // Far-future HTTP-date (> 1 hour) caps at 3,600,000 ms → budget exceeded, throws immediately
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-retry-date-cap" }));
+        setAccountFixture(account({ id: "account-retry-date-cap" }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           .mockResolvedValueOnce(new Response("rate limit", { status: 429, headers: { "Retry-After": "Sun, 29 Nov 2026 15:00:00 GMT" } }));
-        const capErr = await googleBroker.searchGmail("user-1", "personal", "q").catch((e: unknown) => e);
+        const capErr = await googleBroker.searchGmail("user-1", "personal", "q", undefined, binding).catch((e: unknown) => e);
         expect(capErr).toBeInstanceOf(GoogleApiError);
         expect((capErr as GoogleApiError).retryAfterMs).toBe(3_600_000);
       } finally {
@@ -913,7 +1052,7 @@ describe("Google API broker", () => {
       new Response(JSON.stringify({ access_token: token, expires_in: 3600 }), { status: 200 });
 
     it("coalesces 5 concurrent requests for the same account/version into exactly 1 refresh request and populates tokenCache", async () => {
-      mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-coalesce-5", updatedAt: new Date("2026-02-01T00:00:00.000Z") }));
+      setAccountFixture(account({ id: "account-coalesce-5", updatedAt: new Date("2026-02-01T00:00:00.000Z") }));
 
       let tokenCalls = 0;
       let resolveToken!: (res: Response) => void;
@@ -928,7 +1067,7 @@ describe("Google API broker", () => {
       });
 
       const requests = Array.from({ length: 5 }, (_, i) =>
-        googleBroker.searchGmail("user-1", "personal", `q-${i}`),
+        googleBroker.searchGmail("user-1", "personal", `q-${i}`, undefined, binding),
       );
 
       await vi.waitFor(() => expect(tokenCalls).toBe(1));
@@ -940,7 +1079,7 @@ describe("Google API broker", () => {
       expect(mocks.fetch).toHaveBeenCalledTimes(6);
 
       // Subsequent request reuses tokenCache without another refresh
-      await googleBroker.searchGmail("user-1", "personal", "q-cached");
+      await googleBroker.searchGmail("user-1", "personal", "q-cached", undefined, binding);
       expect(tokenCalls).toBe(1);
       expect(mocks.fetch).toHaveBeenCalledTimes(7);
       expect(mocks.fetch.mock.calls[6][1].headers.Authorization).toBe("Bearer coalesced-token-1");
@@ -962,8 +1101,8 @@ describe("Google API broker", () => {
       });
 
       const [resA, resB] = await Promise.all([
-        googleBroker.searchGmail("user-a", "personal", "a"),
-        googleBroker.searchGmail("user-b", "personal", "b"),
+        googleBroker.searchGmail("user-a", "personal", "a", undefined, acctA),
+        googleBroker.searchGmail("user-b", "personal", "b", undefined, acctB),
       ]);
 
       expect(tokenCalls).toBe(2);
@@ -978,15 +1117,15 @@ describe("Google API broker", () => {
     });
 
     it("removes rejected refresh promises from refreshInFlight so subsequent requests retry", async () => {
-      mocks.findGoogleAccount.mockResolvedValue(account({ id: "account-refresh-reject", updatedAt: new Date("2026-02-01T00:00:00.000Z") }));
+      setAccountFixture(account({ id: "account-refresh-reject", updatedAt: new Date("2026-02-01T00:00:00.000Z") }));
 
       mocks.fetch
         .mockResolvedValueOnce(new Response("upstream down", { status: 503 }))
         .mockResolvedValueOnce(tokenOk("recovered-token"))
         .mockResolvedValueOnce(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
 
-      await expect(googleBroker.searchGmail("user-1", "personal", "first")).rejects.toBeInstanceOf(GoogleApiError);
-      await googleBroker.searchGmail("user-1", "personal", "second");
+      await expect(googleBroker.searchGmail("user-1", "personal", "first", undefined, binding)).rejects.toBeInstanceOf(GoogleApiError);
+      await googleBroker.searchGmail("user-1", "personal", "second", undefined, binding);
       expect(mocks.fetch).toHaveBeenCalledTimes(3);
       expect(mocks.fetch.mock.calls[2][1].headers.Authorization).toBe("Bearer recovered-token");
     });
@@ -1014,12 +1153,12 @@ describe("Google API broker", () => {
       });
 
       // Start v1 refresh (stays pending)
-      const p1 = googleBroker.searchGmail("user-1", "personal", "v1").catch((e: unknown) => e);
+      const p1 = googleBroker.searchGmail("user-1", "personal", "v1", undefined, currentAccount).catch((e: unknown) => e);
       await vi.waitFor(() => expect(tokenCall).toBe(1));
 
       // Account is replaced in place (newer updatedAt -> new accountVersion)
       currentAccount = acctV2;
-      await googleBroker.searchGmail("user-1", "personal", "v2");
+      await googleBroker.searchGmail("user-1", "personal", "v2", undefined, currentAccount);
       expect(tokenCall).toBe(2);
 
       // Now stale v1 refresh resolves after v2 already populated tokenCache
@@ -1027,14 +1166,14 @@ describe("Google API broker", () => {
       await p1;
 
       // Subsequent v2 read MUST still get fresh-v2-token, not stale-v1-token
-      await googleBroker.searchGmail("user-1", "personal", "v2-again");
+      await googleBroker.searchGmail("user-1", "personal", "v2-again", undefined, currentAccount);
       expect(tokenCall).toBe(2);
       const lastCall = lastFetchCall();
       expect(lastCall[1].headers.Authorization).toBe("Bearer fresh-v2-token");
     });
 
     it("stops an aborted caller's wait during shared refresh while other callers complete and cleans up abort listeners", async () => {
-      mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-shared-abort", updatedAt: new Date("2026-02-01T00:00:00.000Z") }));
+      setAccountFixture(account({ id: "acct-shared-abort", updatedAt: new Date("2026-02-01T00:00:00.000Z") }));
 
       let tokenCalls = 0;
       let resolveToken!: (res: Response) => void;
@@ -1052,8 +1191,8 @@ describe("Google API broker", () => {
       const healthyCaller = new AbortController();
       const healthyRemoveSpy = vi.spyOn(healthyCaller.signal, "removeEventListener");
 
-      const pAborted = googleBroker.searchGmail("user-1", "personal", "aborted", 10, undefined, abortedCaller.signal).catch((e: unknown) => e);
-      const pHealthy = googleBroker.searchGmail("user-1", "personal", "healthy", 10, undefined, healthyCaller.signal);
+      const pAborted = googleBroker.searchGmail("user-1", "personal", "aborted", 10, binding, abortedCaller.signal).catch((e: unknown) => e);
+      const pHealthy = googleBroker.searchGmail("user-1", "personal", "healthy", 10, binding, healthyCaller.signal);
 
       await vi.waitFor(() => expect(tokenCalls).toBe(1));
 
@@ -1075,13 +1214,13 @@ describe("Google API broker", () => {
   describe("Round 2 — Safe Retries for Eligible Read Operations", () => {
     const tokenOk = () => new Response(JSON.stringify({ access_token: "access-secret", expires_in: 3600 }), { status: 200 });
     const readOps = [
-      { name: "gmail.search", run: () => googleBroker.searchGmail("user-1", "personal", "hello"), okBody: () => JSON.stringify({ messages: [] }) },
-      { name: "gmail.get", run: () => googleBroker.getGmailMessage("user-1", "personal", "msg-1"), okBody: () => JSON.stringify({ id: "msg-1" }) },
-      { name: "calendar.list", run: () => googleBroker.listCalendarEvents("user-1", "personal"), okBody: () => JSON.stringify({ items: [] }) },
-      { name: "calendar.get", run: () => googleBroker.getCalendarEvent("user-1", "personal", "ev-1"), okBody: () => JSON.stringify({ id: "ev-1" }) },
-      { name: "docs.search", run: () => googleBroker.searchDocuments("user-1", "personal", "notes"), okBody: () => JSON.stringify({ files: [] }) },
-      { name: "docs.get", run: () => googleBroker.getDocument("user-1", "personal", "doc-1"), okBody: () => JSON.stringify({ documentId: "doc-1" }) },
-      { name: "docs.export", run: () => googleBroker.exportDocument("user-1", "personal", "doc-1"), okBody: () => "plain text" },
+      { name: "gmail.search", run: () => googleBroker.searchGmail("user-1", "personal", "hello", undefined, binding), okBody: () => JSON.stringify({ messages: [] }) },
+      { name: "gmail.get", run: () => googleBroker.getGmailMessage("user-1", "personal", "msg-1", binding), okBody: () => JSON.stringify({ id: "msg-1" }) },
+      { name: "calendar.list", run: () => googleBroker.listCalendarEvents("user-1", "personal", undefined, undefined, undefined, binding), okBody: () => JSON.stringify({ items: [] }) },
+      { name: "calendar.get", run: () => googleBroker.getCalendarEvent("user-1", "personal", "ev-1", undefined, binding), okBody: () => JSON.stringify({ id: "ev-1" }) },
+      { name: "docs.search", run: () => googleBroker.searchDocuments("user-1", "personal", "notes", undefined, undefined, binding), okBody: () => JSON.stringify({ files: [] }) },
+      { name: "docs.get", run: () => googleBroker.getDocument("user-1", "personal", "doc-1", binding), okBody: () => JSON.stringify({ documentId: "doc-1" }) },
+      { name: "docs.export", run: () => googleBroker.exportDocument("user-1", "personal", "doc-1", undefined, binding), okBody: () => "plain text" },
     ] as const;
 
     it.each(readOps)("retries $name on 429, 503, NETWORK_ERROR, and TIMEOUT (within budget) and succeeds", async (op) => {
@@ -1090,7 +1229,7 @@ describe("Google API broker", () => {
       try {
         // 1. 429 -> success
         mocks.fetch.mockReset();
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: `acct-retry-429-${op.name}` }));
+        setAccountFixture(account({ id: `acct-retry-429-${op.name}` }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           .mockResolvedValueOnce(new Response("rate limited", { status: 429 }))
@@ -1102,7 +1241,7 @@ describe("Google API broker", () => {
 
         // 2. 503 -> success
         mocks.fetch.mockReset();
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: `acct-retry-503-${op.name}` }));
+        setAccountFixture(account({ id: `acct-retry-503-${op.name}` }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           .mockResolvedValueOnce(new Response("unavailable", { status: 503 }))
@@ -1114,7 +1253,7 @@ describe("Google API broker", () => {
 
         // 3. Network failure -> success
         mocks.fetch.mockReset();
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: `acct-retry-net-${op.name}` }));
+        setAccountFixture(account({ id: `acct-retry-net-${op.name}` }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           .mockRejectedValueOnce(new TypeError("ECONNRESET"))
@@ -1126,7 +1265,7 @@ describe("Google API broker", () => {
 
         // 4. Timeout -> success (15s timeout + 250ms backoff = 15.25s < 25s budget)
         mocks.fetch.mockReset();
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: `acct-retry-timeout-${op.name}` }));
+        setAccountFixture(account({ id: `acct-retry-timeout-${op.name}` }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           .mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
@@ -1150,13 +1289,13 @@ describe("Google API broker", () => {
         vi.setSystemTime(new Date("2026-11-29T12:00:00.000Z"));
 
         // Retry-After seconds (2s)
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-retry-after-sec" }));
+        setAccountFixture(account({ id: "acct-retry-after-sec" }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           .mockResolvedValueOnce(new Response("slow down", { status: 429, headers: { "Retry-After": "2" } }))
           .mockResolvedValueOnce(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
 
-        const pSec = googleBroker.searchGmail("user-1", "personal", "sec");
+        const pSec = googleBroker.searchGmail("user-1", "personal", "sec", undefined, binding);
         await vi.advanceTimersByTimeAsync(1999);
         expect(mocks.fetch).toHaveBeenCalledTimes(2); // still sleeping
         await vi.advanceTimersByTimeAsync(1);
@@ -1166,13 +1305,13 @@ describe("Google API broker", () => {
         // Retry-After HTTP-date (+3s)
         vi.setSystemTime(new Date("2026-11-29T12:00:00.000Z"));
         mocks.fetch.mockReset();
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-retry-after-httpdate" }));
+        setAccountFixture(account({ id: "acct-retry-after-httpdate" }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           .mockResolvedValueOnce(new Response("slow down", { status: 503, headers: { "Retry-After": "Sun, 29 Nov 2026 12:00:03 GMT" } }))
           .mockResolvedValueOnce(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
 
-        const pDate = googleBroker.searchGmail("user-1", "personal", "date");
+        const pDate = googleBroker.searchGmail("user-1", "personal", "date", undefined, binding);
         await vi.advanceTimersByTimeAsync(2999);
         expect(mocks.fetch).toHaveBeenCalledTimes(2);
         await vi.advanceTimersByTimeAsync(1);
@@ -1180,7 +1319,7 @@ describe("Google API broker", () => {
 
         // Max 2 retries (3 attempts total)
         mocks.fetch.mockReset();
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-max-2-retries" }));
+        setAccountFixture(account({ id: "acct-max-2-retries" }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           .mockResolvedValueOnce(new Response("err1", { status: 503 }))
@@ -1188,7 +1327,7 @@ describe("Google API broker", () => {
           .mockResolvedValueOnce(new Response("err3", { status: 503 }))
           .mockResolvedValueOnce(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
 
-        const pMax = googleBroker.searchGmail("user-1", "personal", "max").catch((e: unknown) => e);
+        const pMax = googleBroker.searchGmail("user-1", "personal", "max", undefined, binding).catch((e: unknown) => e);
         await vi.advanceTimersByTimeAsync(100);
         const maxErr = await pMax;
         expect(maxErr).toBeInstanceOf(GoogleApiError);
@@ -1197,11 +1336,11 @@ describe("Google API broker", () => {
 
         // Total 25s retry budget respected (Retry-After: 26s exceeds budget on attempt 1 -> no retry)
         mocks.fetch.mockReset();
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-budget-cap" }));
+        setAccountFixture(account({ id: "acct-budget-cap" }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           .mockResolvedValueOnce(new Response("quota", { status: 429, headers: { "Retry-After": "26" } }));
-        const budgetErr = await googleBroker.searchGmail("user-1", "personal", "budget").catch((e: unknown) => e);
+        const budgetErr = await googleBroker.searchGmail("user-1", "personal", "budget", undefined, binding).catch((e: unknown) => e);
         expect(budgetErr).toBeInstanceOf(GoogleApiError);
         expect((budgetErr as GoogleApiError).category).toBe("RATE_LIMITED");
         expect((budgetErr as GoogleApiError).status).toBe(429);
@@ -1213,11 +1352,11 @@ describe("Google API broker", () => {
     });
 
     it.each([400, 403, 404])("does not retry permanent HTTP %i errors", async (status) => {
-      mocks.findGoogleAccount.mockResolvedValue(account({ id: `acct-perm-${status}` }));
+      setAccountFixture(account({ id: `acct-perm-${status}` }));
       mocks.fetch
         .mockResolvedValueOnce(tokenOk())
         .mockResolvedValueOnce(new Response("client error", { status }));
-      const err = await googleBroker.searchGmail("user-1", "personal", "perm").catch((e: unknown) => e);
+      const err = await googleBroker.searchGmail("user-1", "personal", "perm", undefined, binding).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(GoogleApiError);
       expect((err as GoogleApiError).status).toBe(status);
       expect((err as GoogleApiError).retryable).toBe(false);
@@ -1228,13 +1367,13 @@ describe("Google API broker", () => {
       vi.useFakeTimers();
       vi.spyOn(Math, "random").mockReturnValue(1); // 500ms backoff
       try {
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-abort-backoff" }));
+        setAccountFixture(account({ id: "acct-abort-backoff" }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk())
           .mockResolvedValueOnce(new Response("err", { status: 503 }));
 
         const caller = new AbortController();
-        const promise = googleBroker.searchGmail("user-1", "personal", "abort", 10, undefined, caller.signal).catch((e: unknown) => e);
+        const promise = googleBroker.searchGmail("user-1", "personal", "abort", 10, binding, caller.signal).catch((e: unknown) => e);
         await vi.waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(2));
 
         // Abort while sleeping in backoff (before 500ms elapses)
@@ -1255,14 +1394,14 @@ describe("Google API broker", () => {
       new Response(JSON.stringify({ access_token: token, expires_in: 3600 }), { status: 200 });
 
     it("evicts cached token on 401, fetches a fresh token, and retries the read exactly once", async () => {
-      mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-401-recover" }));
+      setAccountFixture(account({ id: "acct-401-recover" }));
       mocks.fetch
         .mockResolvedValueOnce(tokenOk("stale-token"))
         .mockResolvedValueOnce(new Response("unauthorized", { status: 401 }))
         .mockResolvedValueOnce(tokenOk("fresh-token"))
         .mockResolvedValueOnce(new Response(JSON.stringify({ messages: [{ id: "m1" }] }), { status: 200 }));
 
-      const res = await googleBroker.searchGmail("user-1", "personal", "hello");
+      const res = await googleBroker.searchGmail("user-1", "personal", "hello", undefined, binding);
       expect(res).toEqual({ messages: [{ id: "m1" }] });
       expect(mocks.fetch).toHaveBeenCalledTimes(4);
       expect(mocks.fetch.mock.calls[1][1].headers.Authorization).toBe("Bearer stale-token");
@@ -1270,7 +1409,7 @@ describe("Google API broker", () => {
     });
 
     it("coalesces concurrent 401 responses into a single token refresh without a refresh storm", async () => {
-      mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-401-concurrent", updatedAt: new Date("2026-02-01T00:00:00.000Z") }));
+      setAccountFixture(account({ id: "acct-401-concurrent", updatedAt: new Date("2026-02-01T00:00:00.000Z") }));
 
       let tokenCalls = 0;
       const apiCallsByToken: string[] = [];
@@ -1293,8 +1432,8 @@ describe("Google API broker", () => {
 
       // Prime cache with old-token
       // Wait: both concurrent requests start with old-token, both get 401
-      const p1 = googleBroker.searchGmail("user-1", "personal", "q1");
-      const p2 = googleBroker.searchGmail("user-1", "personal", "q2");
+      const p1 = googleBroker.searchGmail("user-1", "personal", "q1", undefined, binding);
+      const p2 = googleBroker.searchGmail("user-1", "personal", "q2", undefined, binding);
 
       await vi.waitFor(() => expect(tokenCalls).toBe(2));
       resolveSecondToken(tokenOk("new-coalesced-token"));
@@ -1306,15 +1445,15 @@ describe("Google API broker", () => {
 
     it("evicts cached token on 401 for write operations without retrying or resending writes", async () => {
       const writeOps = [
-        { name: "gmail.send", run: () => googleBroker.sendGmail("user-1", "personal", { to: "a@example.com", subject: "Hi", body: "Body" }) },
-        { name: "calendar.create", run: () => googleBroker.createCalendarEvent("user-1", "personal", { summary: "Sync" }) },
-        { name: "docs.create", run: () => googleBroker.createDocument("user-1", "personal", "Notes") },
-        { name: "docs.insert", run: () => googleBroker.insertDocumentText("user-1", "personal", "doc-1", "Hello") },
+        { name: "gmail.send", run: () => googleBroker.sendGmail("user-1", "personal", { to: "a@example.com", subject: "Hi", body: "Body" }, binding) },
+        { name: "calendar.create", run: () => googleBroker.createCalendarEvent("user-1", "personal", { summary: "Sync" }, undefined, binding) },
+        { name: "docs.create", run: () => googleBroker.createDocument("user-1", "personal", "Notes", binding) },
+        { name: "docs.insert", run: () => googleBroker.insertDocumentText("user-1", "personal", "doc-1", "Hello", binding) },
       ] as const;
 
       for (const op of writeOps) {
         mocks.fetch.mockReset();
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: `acct-write-401-${op.name}` }));
+        setAccountFixture(account({ id: `acct-write-401-${op.name}` }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk("cached-write-token"))
           .mockResolvedValueOnce(new Response("unauthorized", { status: 401 }));
@@ -1330,20 +1469,20 @@ describe("Google API broker", () => {
         mocks.fetch
           .mockResolvedValueOnce(tokenOk("refreshed-after-write-401"))
           .mockResolvedValueOnce(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
-        await googleBroker.searchGmail("user-1", "personal", "check");
+        await googleBroker.searchGmail("user-1", "personal", "check", undefined, binding);
         expect(mocks.fetch).toHaveBeenCalledTimes(4);
       }
     });
 
     it("does not trigger another refresh on a second 401 and evicts the second rejected token", async () => {
-      mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-401-twice-evict" }));
+      setAccountFixture(account({ id: "acct-401-twice-evict" }));
       mocks.fetch
         .mockResolvedValueOnce(tokenOk("tok-1"))
         .mockResolvedValueOnce(new Response("unauthorized 1", { status: 401 }))
         .mockResolvedValueOnce(tokenOk("tok-2"))
         .mockResolvedValueOnce(new Response("unauthorized 2", { status: 401 }));
 
-      const err = await googleBroker.searchGmail("user-1", "personal", "hello").catch((e: unknown) => e);
+      const err = await googleBroker.searchGmail("user-1", "personal", "hello", undefined, binding).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(GoogleApiError);
       expect((err as GoogleApiError).status).toBe(401);
       expect((err as GoogleApiError).category).toBe("UPSTREAM_AUTH");
@@ -1354,7 +1493,7 @@ describe("Google API broker", () => {
       mocks.fetch
         .mockResolvedValueOnce(tokenOk("tok-3"))
         .mockResolvedValueOnce(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
-      await googleBroker.searchGmail("user-1", "personal", "after");
+      await googleBroker.searchGmail("user-1", "personal", "after", undefined, binding);
       expect(mocks.fetch).toHaveBeenCalledTimes(6);
       expect(lastFetchCall()[1].headers.Authorization).toBe("Bearer tok-3");
     });
@@ -1386,12 +1525,12 @@ describe("Google API broker", () => {
         return Promise.resolve(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
       });
 
-      const pA = googleBroker.searchGmail("user-1", "personal", "req-a").catch((e: unknown) => e);
+      const pA = googleBroker.searchGmail("user-1", "personal", "req-a", undefined, currentAccount).catch((e: unknown) => e);
       await vi.waitFor(() => expect(tokenCalls).toBe(2));
 
       // Account updates to v2 and a concurrent request populates tokenCache with tok-v2-newer
       currentAccount = account({ id: "acct-401-newer-preserved", updatedAt: v2 });
-      await googleBroker.searchGmail("user-1", "personal", "req-b");
+      await googleBroker.searchGmail("user-1", "personal", "req-b", undefined, currentAccount);
       expect(tokenCalls).toBe(3);
 
       // Now request A's second attempt fails with 401; it must NOT evict tok-v2-newer
@@ -1401,7 +1540,7 @@ describe("Google API broker", () => {
       expect((errA as GoogleApiError).status).toBe(401);
 
       // Subsequent v2 request reuses tok-v2-newer without another refresh
-      await googleBroker.searchGmail("user-1", "personal", "req-c");
+      await googleBroker.searchGmail("user-1", "personal", "req-c", undefined, currentAccount);
       expect(tokenCalls).toBe(3);
       expect(lastFetchCall()[1].headers.Authorization).toBe("Bearer tok-v2-newer");
     });
@@ -1411,7 +1550,7 @@ describe("Google API broker", () => {
       vi.spyOn(Math, "random").mockReturnValue(0);
       try {
         // Attempt budget: 1st attempt 401 -> refresh -> 2nd attempt 503 -> retry -> 3rd attempt 503 -> throws (maxAttempts=3)
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-401-then-503-attempts" }));
+        setAccountFixture(account({ id: "acct-401-then-503-attempts" }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk("tok-1"))
           .mockResolvedValueOnce(new Response("unauthorized", { status: 401 }))
@@ -1420,7 +1559,7 @@ describe("Google API broker", () => {
           .mockResolvedValueOnce(new Response("unavailable 2", { status: 503 }))
           .mockResolvedValueOnce(new Response(JSON.stringify({ messages: [] }), { status: 200 }));
 
-        const pAttempts = googleBroker.searchGmail("user-1", "personal", "budget-attempts").catch((e: unknown) => e);
+        const pAttempts = googleBroker.searchGmail("user-1", "personal", "budget-attempts", undefined, binding).catch((e: unknown) => e);
         await vi.advanceTimersByTimeAsync(100);
         const errAttempts = await pAttempts;
         expect(errAttempts).toBeInstanceOf(GoogleApiError);
@@ -1430,14 +1569,14 @@ describe("Google API broker", () => {
 
         // Time budget: 401 -> refresh -> 503 with Retry-After: 26s (> 25s budget) -> throws immediately
         mocks.fetch.mockReset();
-        mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-401-then-503-time" }));
+        setAccountFixture(account({ id: "acct-401-then-503-time" }));
         mocks.fetch
           .mockResolvedValueOnce(tokenOk("tok-a"))
           .mockResolvedValueOnce(new Response("unauthorized", { status: 401 }))
           .mockResolvedValueOnce(tokenOk("tok-b"))
           .mockResolvedValueOnce(new Response("unavailable", { status: 503, headers: { "Retry-After": "26" } }));
 
-        const errTime = await googleBroker.searchGmail("user-1", "personal", "budget-time").catch((e: unknown) => e);
+        const errTime = await googleBroker.searchGmail("user-1", "personal", "budget-time", undefined, binding).catch((e: unknown) => e);
         expect(errTime).toBeInstanceOf(GoogleApiError);
         expect((errTime as GoogleApiError).status).toBe(503);
         expect(mocks.fetch).toHaveBeenCalledTimes(4);
@@ -1448,12 +1587,12 @@ describe("Google API broker", () => {
     });
 
     it("fetches Gmail message metadata with format=metadata and metadataHeaders", async () => {
-      mocks.findGoogleAccount.mockResolvedValue(account({ id: "acct-gmail-meta" }));
+      setAccountFixture(account({ id: "acct-gmail-meta" }));
       mocks.fetch
         .mockResolvedValueOnce(tokenOk("tok-meta"))
         .mockResolvedValueOnce(new Response(JSON.stringify({ id: "m1", threadId: "t1", snippet: "hi" }), { status: 200 }));
 
-      const result = await googleBroker.getGmailMessageMetadata("user-1", "personal", "m1");
+      const result = await googleBroker.getGmailMessageMetadata("user-1", "personal", "m1", binding);
       expect(result).toEqual({ id: "m1", threadId: "t1", snippet: "hi" });
       const apiUrl = new URL(String(mocks.fetch.mock.calls[1][0]));
       expect(apiUrl.pathname).toBe("/gmail/v1/users/me/messages/m1");

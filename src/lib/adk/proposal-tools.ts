@@ -44,6 +44,8 @@ async function createApprovalForOperation(
       conversationId: verified.conversationId,
       label: verified.label,
       googleAccountId: verified.accountId,
+      identityId: verified.identityId,
+      connectionId: verified.connectionId,
       operation,
       payload,
       displayDetails,

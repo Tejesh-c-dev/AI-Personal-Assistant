@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { consumeGoogleWriteApproval, createGoogleWriteApproval, rejectGoogleWriteApproval, updateGoogleWriteApprovalStatus } from "./google-write-approvals";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { consumeGoogleWriteApproval, createGoogleWriteApproval, rejectGoogleWriteApproval, resolveUndispatchedApproval, updateGoogleWriteApprovalStatus } from "./google-write-approvals";
 
 vi.mock("server-only", () => ({}));
 const mocks = vi.hoisted(() => ({
@@ -23,7 +24,7 @@ describe("Google write approvals", () => {
       userId: "user-1",
       conversationId: "conv-1",
       label: "personal",
-      googleAccountId: "account-1",
+      googleAccountId: "account-1", identityId: "identity-1", connectionId: "connection-1",
       operation: "gmail.send",
       payload,
     });
@@ -44,6 +45,27 @@ describe("Google write approvals", () => {
     const result = await rejectGoogleWriteApproval({ id: "approval-1", userId: "user-1", conversationId: "conv-1" });
     expect(set).toHaveBeenCalledWith({ status: "rejected", consumedAt: expect.any(Date) });
     expect(result).toMatchObject({ status: "rejected" });
+  });
+
+  it("restricts recovery to the owned claim and guards pending by expiry and reconnect evidence", async () => {
+    mocks.update.mockReturnValue({ set: mocks.set });
+    mocks.set.mockReturnValue({ where: mocks.where });
+    mocks.where.mockReturnValue({ returning: mocks.returning.mockResolvedValue([]) });
+    const claimedAt = new Date("2026-01-02T03:04:05.123Z");
+    const input = { id: "approval", userId: "owner", conversationId: "conversation", claimedAt, retryable: true };
+    expect(await resolveUndispatchedApproval(input)).toBeNull();
+    expect(mocks.update).toHaveBeenCalledOnce();
+    const dialect = new PgDialect();
+    const where = dialect.sqlToQuery(mocks.where.mock.calls[0][0]);
+    expect(where.params).toEqual(["approval", "owner", "conversation", "confirming", claimedAt.toISOString()]);
+    expect(where.sql).toMatch(/"id" = .*"user_id" = .*"conversation_id" = .*"status" = .*"consumed_at" = /);
+    const fields = mocks.set.mock.calls[0][0];
+    const status = dialect.sqlToQuery(fields.status);
+    expect(status.sql).toContain('"google_accounts"."identity_id" <> "google_write_approvals"."identity_id"');
+    expect(status.sql).toContain('"google_accounts"."connection_id" <> "google_write_approvals"."connection_id"');
+    expect(status.sql.replaceAll("\n", " ")).toMatch(/then 'rejected' .*"expires_at" > now\(\).*then 'pending' else 'failed'/);
+    expect(status.params).toEqual([true]);
+    expect(dialect.sqlToQuery(fields.consumedAt).sql.replaceAll("\n", " ")).toMatch(/"expires_at" > now\(\).*then null else .*"consumed_at"/);
   });
 
   it("records terminal execution state after confirmation consumption", async () => {
@@ -67,7 +89,7 @@ describe("Google write approvals", () => {
             userId: "user-1",
             conversationId: "conv-1",
             accountLabel: renamedLabel, // cascaded from the rename
-            googleAccountId: "account-1",
+            googleAccountId: "account-1", identityId: "identity-1", connectionId: "connection-1",
             operation: "gmail.send",
             payload: JSON.stringify({ subject: "hello" }),
             expiresAt: new Date(Date.now() + 60_000),
@@ -98,7 +120,7 @@ describe("Google write approvals", () => {
       userId: "user-1",
       conversationId: "conv-1",
       label: "personal",
-      googleAccountId: "account-1",
+      googleAccountId: "account-1", identityId: "identity-1", connectionId: "connection-1",
       operation: "gmail.send",
       payload: { body: "data" },
     });

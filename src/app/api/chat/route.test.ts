@@ -12,6 +12,10 @@ vi.mock("../../../lib/auth", () => ({
     return normalized;
   },
 }));
+vi.mock("../../../lib/db", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../../lib/db")>(),
+  getTransactionalDatabase: vi.fn(),
+}));
 vi.mock("../../../lib/conversations", () => ({
   appendMessage: vi.fn().mockResolvedValue({}),
   createConversation: vi.fn().mockResolvedValue({
@@ -48,10 +52,11 @@ vi.mock("../../../lib/adk/confirmation-handler", () => ({
   handleConfirmation: adkMocks.handleConfirmation,
 }));
 
+import { getTransactionalDatabase } from "../../../lib/db";
 import { POST } from "./route";
 import * as auth from "../../../lib/auth";
 import * as conversationRepository from "../../../lib/conversations";
-import { GoogleApiError, GoogleAuthorizationError, GoogleInputValidationError } from "../../../lib/google-api";
+import { ApprovalInvalidatedError, GoogleApiError, GoogleAuthorizationError, GoogleInputValidationError } from "../../../lib/google-api";
 
 const originalFetch = globalThis.fetch;
 
@@ -206,6 +211,7 @@ describe("POST /api/chat", () => {
     expect(conversationRepository.appendMessage).toHaveBeenCalledWith({
       conversationId: "00000000-0000-4000-8000-000000000001",
       role: "assistant",
+      signal: expect.any(AbortSignal),
       content: "Done",
     });
     expect(globalThis.fetch).not.toHaveBeenCalled();
@@ -408,6 +414,7 @@ describe("POST /api/chat", () => {
       expect(conversationRepository.appendMessage).toHaveBeenNthCalledWith(2, {
         conversationId: "00000000-0000-4000-8000-000000000001",
         role: "assistant",
+        signal: expect.any(AbortSignal),
         content: "Please connect a Google account before I can access Gmail.",
       });
       expect(submittedMessage).toBe("Use only the Personal account for Google operations.\n\nList my emails");
@@ -646,7 +653,7 @@ describe("POST /api/chat", () => {
       if (mode === "timeout") {
         expect(response?.status).toBe(504);
         expect(chatCompletions[0]).toMatchObject({
-          outcome: "failure",
+          outcome: "timeout",
           statusCode: 504,
         });
         expect(events).toContainEqual(expect.objectContaining({
@@ -791,7 +798,7 @@ describe("POST /api/chat", () => {
       expect(JSON.stringify(logs)).not.toContain("synthetic streaming cancellation");
     });
 
-    it("streams a genuine agent deadline as a timeout in both lifecycle events", async () => {
+    it.each(["throw", "return"])("streams a deadline as a timeout when the runner ends via %s", async (exit) => {
       vi.stubEnv("CHAT_TIMEOUT_MS", "5");
       vi.mocked(auth.listGoogleAccounts).mockResolvedValueOnce([{ label: "personal", status: "active" }] as never);
       const info = vi.spyOn(console, "info").mockImplementation(() => {});
@@ -803,8 +810,9 @@ describe("POST /api/chat", () => {
         runner: {
           runAsync: async function* ({ abortSignal }: { abortSignal: AbortSignal }) {
             markStarted();
-            await new Promise<void>((_resolve, reject) => {
-              const abort = () => reject(new DOMException("Aborted", "AbortError"));
+            yield { partial: true, content: { parts: [{ text: "unfinished" }] } };
+            await new Promise<void>((resolve, reject) => {
+              const abort = () => exit === "return" ? resolve() : reject(new DOMException("Aborted", "AbortError"));
               if (abortSignal.aborted) abort();
               else abortSignal.addEventListener("abort", abort, { once: true });
             });
@@ -827,6 +835,8 @@ describe("POST /api/chat", () => {
         .map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
 
       expect(body).toContain('"type":"error","error":"The agent request timed out."');
+      expect(body).not.toContain('"type":"final"');
+      expect(conversationRepository.appendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ role: "assistant" }));
       expect(logs).toContainEqual(expect.objectContaining({
         event: "agent.execution.completed", outcome: "timeout", errorCategory: "timeout",
       }));
@@ -834,6 +844,128 @@ describe("POST /api/chat", () => {
         event: "chat.request.completed", outcome: "timeout", errorCategory: "timeout", statusCode: 200,
       }));
       expect(logs.filter((event) => event.event === "chat.request.completed")).toHaveLength(1);
+    });
+
+    it.each([
+      ["timeout", "throw", true], ["timeout", "return", true],
+      ["cancellation", "throw", true], ["cancellation", "return", true],
+      ["timeout", "throw", false], ["timeout", "return", false],
+      ["cancellation", "throw", false], ["cancellation", "return", false],
+    ] as const)("keeps first cause %s before %s with stream=%s", async (first, exit, stream) => {
+      vi.useFakeTimers();
+      vi.stubEnv("CHAT_TIMEOUT_MS", "100");
+      const info = vi.spyOn(console, "info").mockImplementation(() => {});
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const client = new AbortController();
+      const started = Promise.withResolvers<void>();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      adkMocks.createRunner.mockReturnValueOnce({
+        runner: {
+          async *runAsync({ abortSignal }: { abortSignal: AbortSignal }) {
+            yield { partial: true, content: { parts: [{ text: "unfinished" }] } };
+            started.resolve();
+            await gate;
+            if (exit === "throw") abortSignal.throwIfAborted();
+          },
+        },
+        sessionService: { createSession: vi.fn().mockResolvedValue({ events: [] }), appendEvent: vi.fn() },
+      });
+      const request = makeRequest({ message: "race", sessionId: "00000000-0000-4000-8000-000000000002", account: "personal", stream });
+      const input = new Request(request, { signal: client.signal });
+      const removed = vi.spyOn(input.signal, "removeEventListener");
+      const response = POST(input);
+      await started.promise;
+      if (first === "cancellation") client.abort();
+      await vi.advanceTimersByTimeAsync(101);
+      if (first === "timeout") client.abort();
+      release();
+      if (stream) {
+        const text = await (await response).text();
+        expect(text).toContain(first === "timeout" ? "The agent request timed out." : '"status":"cancelled"');
+        expect(text).not.toContain('"type":"final"');
+      } else if (first === "timeout") {
+        expect((await response).status).toBe(504);
+      } else {
+        await expect(response).rejects.toMatchObject({ name: "AbortError" });
+      }
+      expect(removed).toHaveBeenCalledWith("abort", expect.any(Function));
+      expect(vi.getTimerCount()).toBe(0);
+      expect(conversationRepository.appendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ role: "assistant" }));
+      const logs = [...info.mock.calls, ...warn.mock.calls, ...error.mock.calls].map(([line]) => JSON.parse(String(line)));
+      for (const event of ["agent.execution.completed", "chat.request.completed"]) {
+        expect(logs.filter((log) => log.event === event)).toEqual([expect.objectContaining({ outcome: first })]);
+      }
+    });
+
+    describe.each([
+      { stream: false, confirm: false },
+      { stream: true, confirm: false },
+      { stream: false, confirm: true },
+      { stream: true, confirm: true },
+    ])("assistant save with stream=$stream confirm=$confirm", ({ stream, confirm }) => {
+      it.each(["cancellation", "timeout", "after commit"])("handles %s during persistence", async (first) => {
+        vi.useFakeTimers();
+        vi.stubEnv("CHAT_TIMEOUT_MS", "100");
+        const client = new AbortController();
+        const paused = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const committed: string[] = [];
+        const transaction = {
+          insert: () => ({ values: () => ({ returning: async () => [{ id: "assistant-id" }] }) }),
+          update: () => ({ set: () => ({ where: async () => {
+            if (first !== "after commit") {
+              paused.resolve();
+              await release.promise;
+            }
+          } }) }),
+        };
+        vi.mocked(getTransactionalDatabase).mockReturnValueOnce({
+          async transaction(save: (tx: typeof transaction) => Promise<{ id: string }>) {
+            const message = await save(transaction);
+            committed.push(message.id);
+            if (first === "after commit") {
+              paused.resolve();
+              await release.promise;
+            }
+            return message;
+          },
+        } as unknown as ReturnType<typeof getTransactionalDatabase>);
+        const repository = await vi.importActual<typeof conversationRepository>("../../../lib/conversations");
+        vi.mocked(conversationRepository.appendMessage)
+          .mockResolvedValueOnce({} as Awaited<ReturnType<typeof repository.appendMessage>>)
+          .mockImplementationOnce(repository.appendMessage);
+        if (confirm) adkMocks.handleConfirmation.mockResolvedValueOnce({ output: "Done" });
+        else mockAssistant("Done");
+
+        const request = makeRequest({
+          sessionId: "00000000-0000-4000-8000-000000000002",
+          message: confirm ? "CONFIRM 00000000-0000-4000-8000-000000000003" : "Hello",
+          account: "personal", stream,
+        });
+        const input = new Request(request, { signal: client.signal });
+        const removed = vi.spyOn(input.signal, "removeEventListener");
+        const response = POST(input);
+        await paused.promise;
+        if (first !== "timeout") client.abort();
+        await vi.advanceTimersByTimeAsync(101);
+        if (first === "timeout") client.abort();
+        release.resolve();
+
+        if (stream) {
+          const body = await (await response).text();
+          expect(body).not.toContain('"type":"final"');
+          expect(body).toContain(first === "timeout" ? "timed out" : '"status":"cancelled"');
+        } else if (first === "timeout") {
+          expect((await response).status).toBe(504);
+        } else {
+          await expect(response).rejects.toMatchObject({ name: "AbortError" });
+        }
+        expect(committed).toEqual(first === "after commit" ? ["assistant-id"] : []);
+        expect(removed).toHaveBeenCalledWith("abort", expect.any(Function));
+        expect(vi.getTimerCount()).toBe(0);
+      });
     });
 
     it("keeps client-request aborts classified as cancellation while a stream is running", async () => {
@@ -1068,6 +1200,16 @@ describe("POST /api/chat", () => {
       expect(body.error.toLowerCase()).not.toContain("reconnect");
     });
 
+    it.each([false, true])("requires a new proposal after reconnect, streaming=%s", async (stream) => {
+      adkMocks.handleConfirmation.mockRejectedValueOnce(new ApprovalInvalidatedError());
+      const response = await POST(makeRequest({
+        message: "CONFIRM 00000000-0000-4000-8000-000000000099",
+        sessionId: "00000000-0000-4000-8000-000000000002", account: "personal", stream,
+      }));
+      expect(response.status).toBe(stream ? 200 : 409);
+      expect(await response.text()).toContain("Request a new proposal");
+    });
+
     it("preserves GoogleAuthorizationError 403 mapping in non-streaming confirmation", async () => {
       adkMocks.handleConfirmation.mockRejectedValueOnce(new GoogleAuthorizationError("RECONNECT_REQUIRED"));
 
@@ -1156,6 +1298,7 @@ describe("POST /api/chat", () => {
       expect(conversationRepository.appendMessage).toHaveBeenCalledWith({
         conversationId: "00000000-0000-4000-8000-000000000001",
         role: "assistant",
+        signal: expect.any(AbortSignal),
         content: "Hello from stream!",
       });
     });

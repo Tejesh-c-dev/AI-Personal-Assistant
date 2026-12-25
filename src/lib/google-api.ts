@@ -13,6 +13,12 @@ export type GoogleAccountLabel = string;
 export const GOOGLE_OPERATIONS = ["gmail.search", "gmail.get", "gmail.send", "calendar.list", "calendar.get", "calendar.create", "docs.search", "docs.get", "docs.create", "docs.insert", "docs.export"] as const;
 export type GoogleOperation = typeof GOOGLE_OPERATIONS[number];
 export type GoogleReadOperation = Extract<GoogleOperation, "gmail.search" | "gmail.get" | "calendar.list" | "calendar.get" | "docs.search" | "docs.get" | "docs.export">;
+export class ApprovalInvalidatedError extends Error {
+  constructor() {
+    super("The Google connection changed. This approval is invalid. Request a new proposal.");
+  }
+}
+
 export class GoogleAuthorizationError extends Error {
   constructor(public readonly code: "RECONNECT_REQUIRED" | "SCOPE_REQUIRED" | "GOOGLE_API_FAILED" | "INVALID_REQUEST" | "CONFIRMATION_REQUIRED", customMessage?: string) {
     super(customMessage ?? (code === "RECONNECT_REQUIRED" ? "Reconnect this Google account to continue." : code === "SCOPE_REQUIRED" ? "Reconnect this Google account and grant the required permission." : code === "CONFIRMATION_REQUIRED" ? "Confirm this exact action in a separate user turn before it can run." : code === "INVALID_REQUEST" ? "The Google API request is invalid." : "The Google service could not complete the request."));
@@ -225,7 +231,7 @@ export function hasAsciiControlChars(value: string): boolean {
   return /[\x00-\x1F\x7F]/.test(value);
 }
 
-const tokenCache = new Map<string, { token: string; expiresAt: number; accountVersion: number }>();
+const tokenCache = new Map<string, { token: string; expiresAt: number; accountVersion: number; connectionId: string; identityId: string }>();
 
 /**
  * Map for coalescing in‑flight OAuth refreshes. The key combines the Google account ID
@@ -290,21 +296,29 @@ function awaitWithAbort<T>(promise: Promise<T>, callerSignal?: AbortSignal): Pro
   });
 }
 
-async function accessToken(userId: string, label: GoogleAccountLabel, expectedAccountId?: string, callerSignal?: AbortSignal): Promise<string> {
+export type GoogleAccountBinding = Readonly<{ id: string; identityId: string; connectionId: string }>;
+
+function matchesAccount(account: GoogleAccountBinding, expected: GoogleAccountBinding) {
+  return Boolean(expected?.id && expected.identityId && expected.connectionId) &&
+    account.id === expected.id && account.identityId === expected.identityId &&
+    account.connectionId === expected.connectionId;
+}
+
+async function accessToken(userId: string, label: GoogleAccountLabel, expectedBinding: GoogleAccountBinding, callerSignal?: AbortSignal): Promise<string> {
   if (callerSignal?.aborted) {
     throw toAbortError(callerSignal, undefined);
   }
   const account = await findGoogleAccount(userId, label);
-  if (!account || account.status !== "active" || (expectedAccountId && account.id !== expectedAccountId))
+  if (!account || account.status !== "active" || !matchesAccount(account, expectedBinding))
     throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
   if (callerSignal?.aborted) {
     throw toAbortError(callerSignal, undefined);
   }
   const accountVersion = googleAccountVersion(account);
   const cached = tokenCache.get(account.id);
-  if (cached && cached.accountVersion === accountVersion && cached.expiresAt > Date.now() + 60_000) return cached.token;
+  if (cached && cached.connectionId === account.connectionId && cached.identityId === account.identityId && cached.accountVersion === accountVersion && cached.expiresAt > Date.now() + 60_000) return cached.token;
 
-  const refreshKey = `${account.id}:${accountVersion}`;
+  const refreshKey = `${account.id}:${account.identityId}:${account.connectionId}:${accountVersion}`;
   // Coalesce concurrent refreshes using the shared map, while letting individual callers abort their wait.
   const refreshPromise = getRefreshPromise(refreshKey, async () => {
     const refreshToken = decryptGoogleRefreshToken(account.refreshTokenCiphertext);
@@ -342,8 +356,10 @@ async function accessToken(userId: string, label: GoogleAccountLabel, expectedAc
       const record = typeof payload === "object" && payload !== null ? (payload as Record<string, unknown>) : {};
       if (!response.ok) {
         if (record.error === "invalid_grant") {
-          tokenCache.delete(account.id);
-          await markGoogleAccountRevoked(userId, label, account.id);
+          const entry = tokenCache.get(account.id);
+          if (entry?.connectionId === account.connectionId && entry.identityId === account.identityId &&
+              entry.accountVersion === accountVersion) tokenCache.delete(account.id);
+          await markGoogleAccountRevoked(userId, label, account.id, account.connectionId);
           throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
         }
         throw classifyGoogleHttpError(response.status, response.headers?.get?.("retry-after"), false, "oauth.token");
@@ -352,11 +368,17 @@ async function accessToken(userId: string, label: GoogleAccountLabel, expectedAc
         throw new GoogleApiError({ category: "INVALID_RESPONSE", status: response.status, retryable: false, mayHaveExecuted: false, operation: "oauth.token" });
       }
       const tokenStr = record.access_token as string;
-      // Guard against a stale (older accountVersion) refresh overwriting a newer cache entry.
-      const existingCached = tokenCache.get(account.id);
-      if (!existingCached || existingCached.accountVersion <= accountVersion) {
+      // A reconnect can reuse both the row ID and updatedAt. Revalidate after the
+      // network await, then replace only the entry observed by this refresh.
+      const current = await findGoogleAccount(userId, label);
+      if (!current || current.status !== "active" || !matchesAccount(current, expectedBinding)) {
+        throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
+      }
+      if (googleAccountVersion(current) === accountVersion && tokenCache.get(account.id) === cached) {
         tokenCache.set(account.id, {
           token: tokenStr,
+          connectionId: account.connectionId,
+          identityId: account.identityId,
           expiresAt: Date.now() + (typeof record.expires_in === "number" ? record.expires_in : 3600) * 1000,
           accountVersion,
         });
@@ -369,11 +391,11 @@ async function accessToken(userId: string, label: GoogleAccountLabel, expectedAc
   return awaitWithAbort(refreshPromise, callerSignal);
 }
 
-async function apiRequest<T>(userId: string, label: GoogleAccountLabel, operation: GoogleOperation, url: string, method = "GET", body?: unknown, expectedAccountId?: string, callerSignal?: AbortSignal): Promise<T> {
+async function apiRequest<T>(userId: string, label: GoogleAccountLabel, operation: GoogleOperation, url: string, method: string, body: unknown, expectedBinding: GoogleAccountBinding, callerSignal?: AbortSignal): Promise<T> {
   const startedAt = Date.now();
   logEvent("info", "google.api.started", { operation });
   try {
-    const result = await apiRequestWithRetries<T>(userId, label, operation, url, method, body, expectedAccountId, callerSignal);
+    const result = await apiRequestWithRetries<T>(userId, label, operation, url, method, body, expectedBinding, callerSignal);
     logEvent("info", "google.api.completed", {
       operation,
       durationMs: Math.max(0, Date.now() - startedAt),
@@ -397,20 +419,20 @@ async function apiRequest<T>(userId: string, label: GoogleAccountLabel, operatio
   }
 }
 
-async function apiRequestWithRetries<T>(userId: string, label: GoogleAccountLabel, operation: GoogleOperation, url: string, method = "GET", body?: unknown, expectedAccountId?: string, callerSignal?: AbortSignal): Promise<T> {
+async function apiRequestWithRetries<T>(userId: string, label: GoogleAccountLabel, operation: GoogleOperation, url: string, method: string, body: unknown, expectedBinding: GoogleAccountBinding, callerSignal?: AbortSignal): Promise<T> {
   if (callerSignal?.aborted) {
     throw toAbortError(callerSignal, undefined);
   }
+  if (!expectedBinding?.id || !expectedBinding.identityId || !expectedBinding.connectionId) {
+    throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
+  }
   const account = await findGoogleAccount(userId, label);
-  if (!account || account.status !== "active" || (expectedAccountId && account.id !== expectedAccountId))
+  if (!account || account.status !== "active" || !matchesAccount(account, expectedBinding))
     throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
   if (!account.grantedScopes.includes(scopes[operation]))
     throw new GoogleAuthorizationError("SCOPE_REQUIRED");
-  let token = await accessToken(userId, label, expectedAccountId, callerSignal);
-
-  const currentAccount = await findGoogleAccount(userId, label);
-  if (!currentAccount || currentAccount.status !== "active" || currentAccount.id !== account.id || (expectedAccountId && currentAccount.id !== expectedAccountId))
-    throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
+  const binding = { id: account.id, identityId: account.identityId, connectionId: account.connectionId };
+  let token = await accessToken(userId, label, binding, callerSignal);
 
   const isWrite = writes.has(operation);
   const isIdempotentRead = !isWrite && (
@@ -432,6 +454,12 @@ async function apiRequestWithRetries<T>(userId: string, label: GoogleAccountLabe
     if (callerSignal?.aborted) {
       throw toAbortError(callerSignal, undefined);
     }
+    // Revalidate immediately before dispatch, including after a refresh or retry delay.
+    const current = await findGoogleAccount(userId, label);
+    if (!current || current.status !== "active" || !matchesAccount(current, binding)) {
+      throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
+    }
+    if (!current.grantedScopes.includes(scopes[operation])) throw new GoogleAuthorizationError("SCOPE_REQUIRED");
     attempt++;
     const timeoutHandle = createTimeoutSignal(timeoutMs, callerSignal);
     try {
@@ -487,7 +515,9 @@ async function apiRequestWithRetries<T>(userId: string, label: GoogleAccountLabe
         const err = classifyGoogleHttpError(response.status, response.headers?.get?.("retry-after"), isWrite, operation);
         if (response.status === 401) {
           // Only evict if the cached token is the exact rejected one (avoid evicting a newer refresh).
-          if (tokenCache.get(account.id)?.token === token) {
+          const rejected = tokenCache.get(account.id);
+          if (rejected?.token === token && rejected.connectionId === binding.connectionId &&
+              rejected.identityId === binding.identityId) {
             tokenCache.delete(account.id);
           }
           // 401 handling for reads: fetch a fresh token and retry exactly once.
@@ -498,7 +528,7 @@ async function apiRequestWithRetries<T>(userId: string, label: GoogleAccountLabe
               retryAttempt: attempt + 1,
               errorCategory: "upstream_auth",
             });
-            token = await accessToken(userId, label, expectedAccountId, callerSignal);
+            token = await accessToken(userId, label, binding, callerSignal);
             continue;
           }
         }
@@ -752,38 +782,38 @@ function validateGmailSendInput(input: { to: unknown; subject: unknown; body: un
 }
 
 export const googleBroker = {
-  searchDocuments(userId: string, label: GoogleAccountLabel, name: string, matchMode: "exact" | "partial" = "exact", pageToken?: string, expectedAccountId?: string, signal?: AbortSignal) {
+  searchDocuments(userId: string, label: GoogleAccountLabel, name: string, matchMode: "exact" | "partial" = "exact", pageToken: string | undefined, expectedBinding: GoogleAccountBinding, signal?: AbortSignal) {
     const escaped = name.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
     const nameQuery = matchMode === "exact" ? `name = '${escaped}'` : `name contains '${escaped}'`;
     return apiRequest<{ files?: unknown[]; nextPageToken?: unknown }>(userId, label, "docs.search", googleUrl("drive/v3/files", {
       q: `mimeType = 'application/vnd.google-apps.document' and trashed = false and ${nameQuery}`,
       pageSize: "10", fields: "nextPageToken,files(id,name,mimeType,modifiedTime,webViewLink)", ...(pageToken ? { pageToken } : {}),
-    }), "GET", undefined, expectedAccountId, signal);
+    }), "GET", undefined, expectedBinding, signal);
   },
-  searchGmail(userId: string, label: GoogleAccountLabel, query: string, maxResults = 20, expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "gmail.search", googleUrl("gmail/v1/users/me/messages", { q: query, maxResults: String(Math.min(Math.max(maxResults, 1), 100)) }), "GET", undefined, expectedAccountId, signal); },
-  getGmailMessage(userId: string, label: GoogleAccountLabel, messageId: string, expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "gmail.get", googleUrl(`gmail/v1/users/me/messages/${encodeURIComponent(messageId)}`, { format: "full" }), "GET", undefined, expectedAccountId, signal); },
-  getGmailMessageMetadata(userId: string, label: GoogleAccountLabel, messageId: string, expectedAccountId?: string, signal?: AbortSignal) {
+  searchGmail(userId: string, label: GoogleAccountLabel, query: string, maxResults = 20, expectedBinding: GoogleAccountBinding, signal?: AbortSignal) { return apiRequest(userId, label, "gmail.search", googleUrl("gmail/v1/users/me/messages", { q: query, maxResults: String(Math.min(Math.max(maxResults, 1), 100)) }), "GET", undefined, expectedBinding, signal); },
+  getGmailMessage(userId: string, label: GoogleAccountLabel, messageId: string, expectedBinding: GoogleAccountBinding, signal?: AbortSignal) { return apiRequest(userId, label, "gmail.get", googleUrl(`gmail/v1/users/me/messages/${encodeURIComponent(messageId)}`, { format: "full" }), "GET", undefined, expectedBinding, signal); },
+  getGmailMessageMetadata(userId: string, label: GoogleAccountLabel, messageId: string, expectedBinding: GoogleAccountBinding, signal?: AbortSignal) {
     const url = new URL(`https://www.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}`);
     url.searchParams.set("format", "metadata");
     for (const header of ["Subject", "From", "To", "Date"]) {
       url.searchParams.append("metadataHeaders", header);
     }
-    return apiRequest(userId, label, "gmail.search", url.toString(), "GET", undefined, expectedAccountId, signal);
+    return apiRequest(userId, label, "gmail.search", url.toString(), "GET", undefined, expectedBinding, signal);
   },
-  async sendGmail(userId: string, label: GoogleAccountLabel, input: { to: string; subject: string; body: string }, expectedAccountId?: string, signal?: AbortSignal) {
+  async sendGmail(userId: string, label: GoogleAccountLabel, input: { to: string; subject: string; body: string }, expectedBinding: GoogleAccountBinding, signal?: AbortSignal) {
     validateGmailSendInput(input);
     const toHeader = formatMimeToHeader(input.to.trim());
     const encodedSubject = encodeMimeSubject(input.subject);
     const raw = Buffer.from(`To: ${toHeader}\r\nSubject: ${encodedSubject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n${input.body}`).toString("base64url");
-    return apiRequest(userId, label, "gmail.send", googleUrl("gmail/v1/users/me/messages/send"), "POST", { raw }, expectedAccountId, signal);
+    return apiRequest(userId, label, "gmail.send", googleUrl("gmail/v1/users/me/messages/send"), "POST", { raw }, expectedBinding, signal);
   },
-  listCalendarEvents(userId: string, label: GoogleAccountLabel, calendarId = "primary", timeMin?: string, timeMax?: string, expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "calendar.list", googleUrl(`calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`, { ...(timeMin ? { timeMin } : {}), ...(timeMax ? { timeMax } : {}), singleEvents: "true", orderBy: "startTime" }), "GET", undefined, expectedAccountId, signal); },
-  getCalendarEvent(userId: string, label: GoogleAccountLabel, eventId: string, calendarId = "primary", expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "calendar.get", googleUrl(`calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`), "GET", undefined, expectedAccountId, signal); },
-  createCalendarEvent(userId: string, label: GoogleAccountLabel, event: Record<string, unknown>, calendarId = "primary", expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "calendar.create", googleUrl(`calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`), "POST", event, expectedAccountId, signal); },
-  getDocument(userId: string, label: GoogleAccountLabel, documentId: string, expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "docs.get", docsUrl(`v1/documents/${encodeURIComponent(documentId)}`), "GET", undefined, expectedAccountId, signal); },
-  createDocument(userId: string, label: GoogleAccountLabel, title: string, expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "docs.create", docsUrl("v1/documents"), "POST", { title }, expectedAccountId, signal); },
-  insertDocumentText(userId: string, label: GoogleAccountLabel, documentId: string, text: string, expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "docs.insert", docsUrl(`v1/documents/${encodeURIComponent(documentId)}:batchUpdate`), "POST", { requests: [{ insertText: { location: { index: 1 }, text } }] }, expectedAccountId, signal); },
-  exportDocument(userId: string, label: GoogleAccountLabel, documentId: string, mimeType = "text/plain", expectedAccountId?: string, signal?: AbortSignal) { return apiRequest(userId, label, "docs.export", googleUrl(`drive/v3/files/${encodeURIComponent(documentId)}/export`, { mimeType }), "GET", undefined, expectedAccountId, signal); },
+  listCalendarEvents(userId: string, label: GoogleAccountLabel, calendarId = "primary", timeMin: string | undefined, timeMax: string | undefined, expectedBinding: GoogleAccountBinding, signal?: AbortSignal) { return apiRequest(userId, label, "calendar.list", googleUrl(`calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`, { ...(timeMin ? { timeMin } : {}), ...(timeMax ? { timeMax } : {}), singleEvents: "true", orderBy: "startTime" }), "GET", undefined, expectedBinding, signal); },
+  getCalendarEvent(userId: string, label: GoogleAccountLabel, eventId: string, calendarId = "primary", expectedBinding: GoogleAccountBinding, signal?: AbortSignal) { return apiRequest(userId, label, "calendar.get", googleUrl(`calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`), "GET", undefined, expectedBinding, signal); },
+  createCalendarEvent(userId: string, label: GoogleAccountLabel, event: Record<string, unknown>, calendarId = "primary", expectedBinding: GoogleAccountBinding, signal?: AbortSignal) { return apiRequest(userId, label, "calendar.create", googleUrl(`calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`), "POST", event, expectedBinding, signal); },
+  getDocument(userId: string, label: GoogleAccountLabel, documentId: string, expectedBinding: GoogleAccountBinding, signal?: AbortSignal) { return apiRequest(userId, label, "docs.get", docsUrl(`v1/documents/${encodeURIComponent(documentId)}`), "GET", undefined, expectedBinding, signal); },
+  createDocument(userId: string, label: GoogleAccountLabel, title: string, expectedBinding: GoogleAccountBinding, signal?: AbortSignal) { return apiRequest(userId, label, "docs.create", docsUrl("v1/documents"), "POST", { title }, expectedBinding, signal); },
+  insertDocumentText(userId: string, label: GoogleAccountLabel, documentId: string, text: string, expectedBinding: GoogleAccountBinding, signal?: AbortSignal) { return apiRequest(userId, label, "docs.insert", docsUrl(`v1/documents/${encodeURIComponent(documentId)}:batchUpdate`), "POST", { requests: [{ insertText: { location: { index: 1 }, text } }] }, expectedBinding, signal); },
+  exportDocument(userId: string, label: GoogleAccountLabel, documentId: string, mimeType = "text/plain", expectedBinding: GoogleAccountBinding, signal?: AbortSignal) { return apiRequest(userId, label, "docs.export", googleUrl(`drive/v3/files/${encodeURIComponent(documentId)}/export`, { mimeType }), "GET", undefined, expectedBinding, signal); },
 };
 export const googleReadBroker = googleBroker;
 
@@ -791,18 +821,21 @@ const CAPABILITY_ISSUER = "ai-personal-assistant";
 function capabilityKey(): Uint8Array { const secret = process.env.GOOGLE_CAPABILITY_SECRET; if (!secret || secret.length < 32) throw new Error("GOOGLE_CAPABILITY_SECRET must be configured with at least 32 characters."); return new TextEncoder().encode(secret); }
 // Capabilities are operation and account scoped, short lived, and bound to the exact write payload.
 // The chat route supplies write grants only after matching a separately confirmed pending action.
-export async function issueGoogleCapability(userId: string, label: GoogleAccountLabel, operations: readonly GoogleOperation[], ttlSeconds = 300, approvedPayloads: Record<string, string> = {}, expectedAccountId?: string): Promise<string> {
+export async function issueGoogleCapability(userId: string, label: GoogleAccountLabel, operations: readonly GoogleOperation[], ttlSeconds = 300, approvedPayloads: Record<string, string> = {}, expectedBinding?: GoogleAccountBinding): Promise<string> {
   if (!operations.length || operations.some((operation) => !GOOGLE_OPERATIONS.includes(operation))) throw new GoogleAuthorizationError("INVALID_REQUEST");
   const account = await findGoogleAccount(userId, label);
   if (!account || account.status !== "active") throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
-  if (expectedAccountId && account.id !== expectedAccountId) throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
+  if (expectedBinding !== undefined && !matchesAccount(account, expectedBinding)) throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
   if (operations.some((operation) => !account.grantedScopes.includes(scopes[operation]))) throw new GoogleAuthorizationError("SCOPE_REQUIRED");
   const permitted = operations.filter((operation) => !writes.has(operation) || Boolean(approvedPayloads[operation]));
   if (!permitted.length) throw new GoogleAuthorizationError("CONFIRMATION_REQUIRED");
+  if (permitted.some((operation) => writes.has(operation)) && !expectedBinding) {
+    throw new GoogleAuthorizationError("CONFIRMATION_REQUIRED");
+  }
   const nonce = randomUUID();
   const expiresAt = new Date(Date.now() + Math.min(Math.max(ttlSeconds, 1), 600) * 1000);
   await getDatabase().insert(googleCapabilities).values({ nonce, expiresAt });
-  return new SignJWT({ label, operations: permitted, approvedPayloads, accountId: account.id, accountIdentityId: account.identityId, accountVersion: googleAccountVersion(account), nonce }).setProtectedHeader({ alg: "HS256" }).setIssuer(CAPABILITY_ISSUER).setSubject(userId).setIssuedAt().setExpirationTime(expiresAt).sign(capabilityKey());
+  return new SignJWT({ label, operations: permitted, approvedPayloads, accountId: account.id, accountIdentityId: account.identityId, connectionId: account.connectionId, accountVersion: googleAccountVersion(account), nonce }).setProtectedHeader({ alg: "HS256" }).setIssuer(CAPABILITY_ISSUER).setSubject(userId).setIssuedAt().setExpirationTime(expiresAt).sign(capabilityKey());
 }
 export async function issueGoogleProposalCapability(userId: string, label: GoogleAccountLabel, operation: GoogleOperation, conversationId: string, ttlSeconds = 300): Promise<string> {
   if (!writes.has(operation)) throw new GoogleAuthorizationError("INVALID_REQUEST");
@@ -812,24 +845,24 @@ export async function issueGoogleProposalCapability(userId: string, label: Googl
   const nonce = randomUUID();
   const expiresAt = new Date(Date.now() + Math.min(Math.max(ttlSeconds, 1), 600) * 1000);
   await getDatabase().insert(googleCapabilities).values({ nonce, expiresAt });
-  return new SignJWT({ label, operation, conversationId, accountId: account.id, accountIdentityId: account.identityId, accountVersion: googleAccountVersion(account), purpose: "propose", nonce }).setProtectedHeader({ alg: "HS256" }).setIssuer(CAPABILITY_ISSUER).setSubject(userId).setIssuedAt().setExpirationTime(expiresAt).sign(capabilityKey());
+  return new SignJWT({ label, operation, conversationId, accountId: account.id, accountIdentityId: account.identityId, connectionId: account.connectionId, accountVersion: googleAccountVersion(account), purpose: "propose", nonce }).setProtectedHeader({ alg: "HS256" }).setIssuer(CAPABILITY_ISSUER).setSubject(userId).setIssuedAt().setExpirationTime(expiresAt).sign(capabilityKey());
 }
 async function consumeCapabilityNonce(nonce: string) {
   const consumedAt = new Date();
   const consumed = await getDatabase().update(googleCapabilities).set({ consumedAt }).where(and(eq(googleCapabilities.nonce, nonce), isNull(googleCapabilities.consumedAt), gt(googleCapabilities.expiresAt, consumedAt))).returning();
   if (!consumed.length) throw new Error();
 }
-export async function verifyGoogleProposalCapability(token: string, operation: GoogleOperation): Promise<{ userId: string; label: GoogleAccountLabel; conversationId: string; accountId: string }> {
+export async function verifyGoogleProposalCapability(token: string, operation: GoogleOperation): Promise<{ userId: string; label: GoogleAccountLabel; conversationId: string; accountId: string; identityId: string; connectionId: string }> {
   try {
     const { payload } = await jwtVerify(token, capabilityKey(), { issuer: CAPABILITY_ISSUER });
     if (payload.purpose !== "propose" || payload.operation !== operation || typeof payload.sub !== "string" || typeof payload.conversationId !== "string" || typeof payload.nonce !== "string" || typeof payload.accountId !== "string" || typeof payload.accountIdentityId !== "string" || typeof payload.accountVersion !== "number" || typeof payload.label !== "string" || !payload.label || !writes.has(operation)) throw new Error();
     const activeAccount = await findGoogleAccount(payload.sub, payload.label);
-    if (!activeAccount || activeAccount.status !== "active" || activeAccount.id !== payload.accountId || activeAccount.identityId !== payload.accountIdentityId || googleAccountVersion(activeAccount) !== payload.accountVersion) throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
+    if (!activeAccount || activeAccount.status !== "active" || activeAccount.id !== payload.accountId || activeAccount.identityId !== payload.accountIdentityId || !activeAccount.connectionId || activeAccount.connectionId !== payload.connectionId || googleAccountVersion(activeAccount) !== payload.accountVersion) throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
     await consumeCapabilityNonce(payload.nonce);
-    return { userId: payload.sub, label: payload.label, conversationId: payload.conversationId, accountId: payload.accountId };
+    return { userId: payload.sub, label: payload.label, conversationId: payload.conversationId, accountId: payload.accountId, identityId: activeAccount.identityId, connectionId: activeAccount.connectionId };
   } catch (error) { if (error instanceof GoogleAuthorizationError) throw error; throw new GoogleAuthorizationError("INVALID_REQUEST"); }
 }
-export async function verifyGoogleCapability(token: string, userId: string, label: GoogleAccountLabel, operation: GoogleOperation, input?: unknown): Promise<{ accountId: string }> {
+export async function verifyGoogleCapability(token: string, userId: string, label: GoogleAccountLabel, operation: GoogleOperation, input?: unknown): Promise<GoogleAccountBinding> {
   try {
     const { payload } = await jwtVerify(token, capabilityKey(), { issuer: CAPABILITY_ISSUER, subject: userId });
     if (payload.label !== label || !Array.isArray(payload.operations) || !payload.operations.includes(operation)) throw new Error();
@@ -838,10 +871,10 @@ export async function verifyGoogleCapability(token: string, userId: string, labe
     }
     if (typeof payload.accountId !== "string" || typeof payload.accountIdentityId !== "string" || typeof payload.accountVersion !== "number") throw new Error();
     const activeAccount = await findGoogleAccount(userId, label);
-    if (!activeAccount || activeAccount.status !== "active" || activeAccount.id !== payload.accountId || activeAccount.identityId !== payload.accountIdentityId || googleAccountVersion(activeAccount) !== payload.accountVersion) throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
+    if (!activeAccount || activeAccount.status !== "active" || activeAccount.id !== payload.accountId || activeAccount.identityId !== payload.accountIdentityId || !activeAccount.connectionId || activeAccount.connectionId !== payload.connectionId || googleAccountVersion(activeAccount) !== payload.accountVersion) throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
     if (typeof payload.nonce !== "string") throw new Error();
     await consumeCapabilityNonce(payload.nonce);
-    return { accountId: payload.accountId };
+    return { id: payload.accountId, identityId: activeAccount.identityId, connectionId: activeAccount.connectionId };
   } catch (error) {
     if (error instanceof GoogleAuthorizationError) throw error;
     throw new GoogleAuthorizationError(writes.has(operation) ? "CONFIRMATION_REQUIRED" : "INVALID_REQUEST");

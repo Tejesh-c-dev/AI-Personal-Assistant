@@ -2,7 +2,7 @@ import "server-only";
 
 import { and, asc, desc, eq, sql } from "drizzle-orm";
 
-import { getDatabase } from "./db";
+import { getDatabase, getTransactionalDatabase } from "./db";
 import { conversations, messages, type Conversation, type Message } from "./db/schema";
 import {
   HISTORY_OMISSION_MARKER,
@@ -113,11 +113,21 @@ export async function appendMessage(input: {
   conversationId: string;
   role: MessageRole;
   content: string;
+  signal?: AbortSignal;
 }): Promise<Message> {
-  const db = getDatabase();
-  const [message] = await db.insert(messages).values(input).returning();
-  await db.update(conversations).set({ updatedAt: new Date() }).where(eq(conversations.id, input.conversationId));
-  return message;
+  const { signal, ...values } = input;
+  async function save(db: Pick<ReturnType<typeof getDatabase>, "insert" | "update">) {
+    signal?.throwIfAborted();
+    const [message] = await db.insert(messages).values(values).returning();
+    signal?.throwIfAborted();
+    await db.update(conversations).set({ updatedAt: new Date() }).where(eq(conversations.id, values.conversationId));
+    // Throwing here makes Drizzle roll back before it issues COMMIT.
+    signal?.throwIfAborted();
+    return message;
+  }
+  if (!signal) return save(getDatabase());
+  signal.throwIfAborted();
+  return getTransactionalDatabase().transaction(save);
 }
 
 export async function findConversationBySessionId(userId: string, sessionId: string): Promise<Conversation | null> {

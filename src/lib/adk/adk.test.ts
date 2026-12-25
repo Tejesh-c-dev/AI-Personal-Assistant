@@ -30,6 +30,8 @@ const mocks = vi.hoisted(() => ({
   listGoogleAccounts: vi.fn(),
   createGoogleWriteApproval: vi.fn(),
   consumeGoogleWriteApproval: vi.fn(),
+  rejectGoogleWriteApproval: vi.fn(),
+  resolveUndispatchedApproval: vi.fn(),
   updateGoogleWriteApprovalStatus: vi.fn(),
   issueGoogleCapability: vi.fn(),
   issueGoogleProposalCapability: vi.fn(),
@@ -97,6 +99,8 @@ vi.mock("../google-api", async (importOriginal) => {
 vi.mock("../google-write-approvals", () => ({
   createGoogleWriteApproval: mocks.createGoogleWriteApproval,
   consumeGoogleWriteApproval: mocks.consumeGoogleWriteApproval,
+  rejectGoogleWriteApproval: mocks.rejectGoogleWriteApproval,
+  resolveUndispatchedApproval: mocks.resolveUndispatchedApproval,
   updateGoogleWriteApprovalStatus: mocks.updateGoogleWriteApprovalStatus,
 }));
 
@@ -131,24 +135,26 @@ describe("ADK Integration & Security Suite", () => {
     updatedAt: new Date(),
   };
 
+  const connection = { identityId: "ident-1", connectionId: "connection-1" };
+  const readBinding = { id: "acct-uuid-1", ...connection };
   beforeEach(() => {
     vi.clearAllMocks();
 
     mocks.issueGoogleCapability.mockResolvedValue("mock-capability-jwt");
-    mocks.verifyGoogleCapability.mockResolvedValue({ accountId: "acct-uuid-1" });
+    mocks.verifyGoogleCapability.mockResolvedValue(readBinding);
     mocks.issueGoogleProposalCapability.mockResolvedValue("mock-proposal-jwt");
     mocks.updateGoogleWriteApprovalStatus.mockResolvedValue({ status: "approved" });
     mocks.verifyGoogleProposalCapability.mockResolvedValue({
       userId: dummyUser.id,
       label: "personal",
       conversationId: dummyConversation.id,
-      accountId: "acct-uuid-1",
+      accountId: "acct-uuid-1", ...connection,
     });
 
     mocks.findGoogleAccount.mockResolvedValue({
       id: "acct-uuid-1",
       userId: dummyUser.id,
-      identityId: "ident-1",
+      ...connection,
       label: "personal",
       refreshTokenCiphertext: "cipher",
       grantedScopes: ["https://www.googleapis.com/auth/gmail.send"],
@@ -206,7 +212,7 @@ describe("ADK Integration & Security Suite", () => {
         "personal",
         "important report",
         5,
-        "acct-uuid-1",
+        readBinding,
       );
       expect(result).toEqual({ messages: [{ id: "m1", threadId: "t1" }] });
     });
@@ -219,7 +225,7 @@ describe("ADK Integration & Security Suite", () => {
       const searchTool = buildReadTools({ userId: dummyUser.id, selectedLabels: ["personal"] }).find((tool) => tool.name === "personal_docs_search");
       const result = await searchTool!.runAsync({ args: { name: "Quarterly plan", matchMode: "exact", userId: "other-user", accountId: "other-account" }, toolContext: {} as never });
       expect(mocks.issueGoogleCapability).toHaveBeenCalledWith(dummyUser.id, "personal", ["docs.search"]);
-      expect(mocks.searchDocuments).toHaveBeenCalledWith(dummyUser.id, "personal", "Quarterly plan", "exact", undefined, "acct-uuid-1");
+      expect(mocks.searchDocuments).toHaveBeenCalledWith(dummyUser.id, "personal", "Quarterly plan", "exact", undefined, readBinding);
       expect(result).toEqual({ files: [{ documentId: "synthetic-doc", name: "Quarterly plan", mimeType: "application/vnd.google-apps.document", modifiedTime: "2026-11-14T00:00:00Z", webViewLink: "https://docs.google.test/doc", account: "personal" }], nextPageToken: "next-page" });
     });
 
@@ -233,8 +239,8 @@ describe("ADK Integration & Security Suite", () => {
       const proposal = buildProposalTools({ userId: dummyUser.id, conversationId: dummyConversation.id, selectedLabels: ["personal"] });
       const proposed = await proposal.find((tool) => tool.name === "personal_propose_insert_document_text")!.runAsync({ args: { documentId: found.files[0].documentId, documentName: "Trip Notes", text: "Packing list" }, toolContext: {} as never });
       expect(found.files[0].account).toBe("personal");
-      expect(mocks.getDocument).toHaveBeenCalledWith(dummyUser.id, "personal", "synthetic-doc-42", "acct-uuid-1");
-      expect(mocks.createGoogleWriteApproval).toHaveBeenCalledWith(expect.objectContaining({ label: "personal", googleAccountId: "acct-uuid-1", operation: "docs.insert", payload: { documentId: "synthetic-doc-42", text: "Packing list" } }));
+      expect(mocks.getDocument).toHaveBeenCalledWith(dummyUser.id, "personal", "synthetic-doc-42", readBinding);
+      expect(mocks.createGoogleWriteApproval).toHaveBeenCalledWith(expect.objectContaining({ label: "personal", googleAccountId: "acct-uuid-1", ...connection, operation: "docs.insert", payload: { documentId: "synthetic-doc-42", text: "Packing list" } }));
       expect(doc).toMatchObject({ documentId: "synthetic-doc-42", title: "Trip Notes" });
       expect(proposed).toMatchObject({ status: "pending_confirmation" });
       expect(mocks.insertDocumentText).not.toHaveBeenCalled();
@@ -266,10 +272,10 @@ describe("ADK Integration & Security Suite", () => {
       expect(JSON.stringify(docsResult)).toContain(hostile);
       expect(tools.map((tool) => tool.name).every((name) => name.startsWith("personal_"))).toBe(true);
       expect(mocks.issueGoogleCapability).toHaveBeenCalledWith(dummyUser.id, "personal", ["gmail.search"]);
-      expect(mocks.searchGmail).toHaveBeenCalledWith(dummyUser.id, "personal", "synthetic hostile message", 10, "acct-uuid-1");
+      expect(mocks.searchGmail).toHaveBeenCalledWith(dummyUser.id, "personal", "synthetic hostile message", 10, readBinding);
       expect(mocks.searchGmail).not.toHaveBeenCalledWith("user-b", "work", expect.anything(), expect.anything(), expect.anything());
-      expect(mocks.getCalendarEvent).toHaveBeenCalledWith(dummyUser.id, "personal", "synthetic-event", "primary", "acct-uuid-1");
-      expect(mocks.exportDocument).toHaveBeenCalledWith(dummyUser.id, "personal", "synthetic-doc", "text/plain", "acct-uuid-1");
+      expect(mocks.getCalendarEvent).toHaveBeenCalledWith(dummyUser.id, "personal", "synthetic-event", "primary", readBinding);
+      expect(mocks.exportDocument).toHaveBeenCalledWith(dummyUser.id, "personal", "synthetic-doc", "text/plain", readBinding);
       expect(mocks.sendGmail).not.toHaveBeenCalled();
       expect(mocks.createCalendarEvent).not.toHaveBeenCalled();
     });
@@ -286,10 +292,10 @@ describe("ADK Integration & Security Suite", () => {
         args: { query: "test", maxResults: 100 },
         toolContext: {} as never,
       });
-      expect(mocks.searchGmail).toHaveBeenCalledWith(dummyUser.id, "personal", "test", 20, "acct-uuid-1");
+      expect(mocks.searchGmail).toHaveBeenCalledWith(dummyUser.id, "personal", "test", 20, readBinding);
     });
 
-    it("passes verified expectedAccountId and caller abortSignal through all seven read tools", async () => {
+    it("passes verified binding and caller abortSignal through all seven read tools", async () => {
       mocks.searchGmail.mockResolvedValue({ messages: [] });
       mocks.getGmailMessage.mockResolvedValue({ id: "m1", threadId: "t1", snippet: "ok" });
       mocks.listCalendarEvents.mockResolvedValue({ items: [] });
@@ -311,13 +317,13 @@ describe("ADK Integration & Security Suite", () => {
       await byName("personal_docs_get").runAsync({ args: { documentId: "d1" }, toolContext });
       await byName("personal_docs_export").runAsync({ args: { documentId: "d1" }, toolContext });
 
-      expect(mocks.searchGmail).toHaveBeenCalledWith(dummyUser.id, "personal", "q", 10, "acct-uuid-1", controller.signal);
-      expect(mocks.getGmailMessage).toHaveBeenCalledWith(dummyUser.id, "personal", "m1", "acct-uuid-1", controller.signal);
-      expect(mocks.listCalendarEvents).toHaveBeenCalledWith(dummyUser.id, "personal", "primary", undefined, undefined, "acct-uuid-1", controller.signal);
-      expect(mocks.getCalendarEvent).toHaveBeenCalledWith(dummyUser.id, "personal", "e1", "primary", "acct-uuid-1", controller.signal);
-      expect(mocks.searchDocuments).toHaveBeenCalledWith(dummyUser.id, "personal", "Doc", "exact", undefined, "acct-uuid-1", controller.signal);
-      expect(mocks.getDocument).toHaveBeenCalledWith(dummyUser.id, "personal", "d1", "acct-uuid-1", controller.signal);
-      expect(mocks.exportDocument).toHaveBeenCalledWith(dummyUser.id, "personal", "d1", "text/plain", "acct-uuid-1", controller.signal);
+      expect(mocks.searchGmail).toHaveBeenCalledWith(dummyUser.id, "personal", "q", 10, readBinding, controller.signal);
+      expect(mocks.getGmailMessage).toHaveBeenCalledWith(dummyUser.id, "personal", "m1", readBinding, controller.signal);
+      expect(mocks.listCalendarEvents).toHaveBeenCalledWith(dummyUser.id, "personal", "primary", undefined, undefined, readBinding, controller.signal);
+      expect(mocks.getCalendarEvent).toHaveBeenCalledWith(dummyUser.id, "personal", "e1", "primary", readBinding, controller.signal);
+      expect(mocks.searchDocuments).toHaveBeenCalledWith(dummyUser.id, "personal", "Doc", "exact", undefined, readBinding, controller.signal);
+      expect(mocks.getDocument).toHaveBeenCalledWith(dummyUser.id, "personal", "d1", readBinding, controller.signal);
+      expect(mocks.exportDocument).toHaveBeenCalledWith(dummyUser.id, "personal", "d1", "text/plain", readBinding, controller.signal);
     });
 
     it("returns sanitized structured errors for GoogleApiError and GoogleAuthorizationError while preserving other account reads", async () => {
@@ -466,7 +472,7 @@ describe("ADK Integration & Security Suite", () => {
         userId: dummyUser.id,
         conversationId: dummyConversation.id,
         label: "personal",
-        googleAccountId: "acct-uuid-1",
+        googleAccountId: "acct-uuid-1", ...connection,
         operation: "gmail.send",
         payload: {
           to: "friend@example.com",
@@ -577,7 +583,7 @@ describe("ADK Integration & Security Suite", () => {
         userId: dummyUser.id,
         conversationId: dummyConversation.id,
         label: "personal",
-        accountId: "acct-uuid-1",
+        accountId: "acct-uuid-1", ...connection,
       });
       mocks.createGoogleWriteApproval.mockResolvedValueOnce({
         approvalId: "appr-unicode-1",
@@ -604,7 +610,7 @@ describe("ADK Integration & Security Suite", () => {
         userId: dummyUser.id,
         conversationId: dummyConversation.id,
         label: "personal",
-        googleAccountId: "acct-uuid-1",
+        googleAccountId: "acct-uuid-1", ...connection,
         operation: "gmail.send",
         payload: {
           to: "friend@example.com",
@@ -663,7 +669,7 @@ describe("ADK Integration & Security Suite", () => {
                   userId: dummyUser.id,
                   conversationId: dummyConversation.id,
                   accountLabel: "personal",
-                  googleAccountId: "acct-uuid-1",
+                  googleAccountId: "acct-uuid-1", ...connection,
                   operation: "gmail.send",
                   payload: JSON.stringify({ to: "a@b.com" }),
                   expiresAt: new Date(Date.now() + 60000),
@@ -698,7 +704,7 @@ describe("ADK Integration & Security Suite", () => {
                   userId: dummyUser.id,
                   conversationId: dummyConversation.id,
                   accountLabel: "personal",
-                  googleAccountId: "acct-uuid-1",
+                  googleAccountId: "acct-uuid-1", ...connection,
                   operation: "gmail.send",
                   payload: JSON.stringify({ to: "a@b.com" }),
                   expiresAt: new Date(Date.now() + 60000),
@@ -741,6 +747,57 @@ describe("ADK Integration & Security Suite", () => {
       ).rejects.toThrow("This approval has expired, already been used, or does not exist");
     });
 
+    it.each([
+      { identityId: "ident-2", connectionId: "connection-1" },
+      { identityId: "ident-1", connectionId: "connection-2" },
+    ])("rejects a proposal after replacing the same account label with %o", async (replacement) => {
+      mocks.createGoogleWriteApproval.mockResolvedValueOnce({
+        approvalId: validApprovalId, expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      });
+      const tools = buildProposalTools({
+        userId: dummyUser.id, conversationId: dummyConversation.id, selectedLabels: ["personal"],
+      });
+      await tools.find((tool) => tool.name === "personal_propose_send_email")!.runAsync({
+        args: { to: "friend@example.test", subject: "Lunch", body: "At noon" }, toolContext: {} as never,
+      });
+      const [stored] = mocks.createGoogleWriteApproval.mock.calls[0];
+      expect(stored).toMatchObject({ googleAccountId: "acct-uuid-1", ...connection });
+      mocks.select.mockReturnValue({
+        from: () => ({ where: () => ({ limit: async () => [{ ...stored, id: validApprovalId, accountLabel: stored.label }] }) }),
+      });
+      mocks.findGoogleAccount.mockResolvedValueOnce({ id: stored.googleAccountId, status: "active", ...replacement });
+      mocks.rejectGoogleWriteApproval.mockResolvedValueOnce({ status: "rejected" });
+      await expect(handleConfirmation({
+        approvalId: validApprovalId, user: dummyUser, conversation: dummyConversation, selectedAccount: "personal",
+      })).rejects.toThrow("Request a new proposal");
+      expect(mocks.rejectGoogleWriteApproval).toHaveBeenCalledWith({
+        id: validApprovalId, userId: dummyUser.id, conversationId: dummyConversation.id, onlyIfReconnected: true,
+      });
+      expect(mocks.consumeGoogleWriteApproval).not.toHaveBeenCalled();
+      expect(mocks.issueGoogleCapability).not.toHaveBeenCalled();
+      expect(mocks.sendGmail).not.toHaveBeenCalled();
+    });
+
+    it.each(["database", "concurrent", "reconnected"])("handles %s during consumption without a write", async (mode) => {
+      mocks.select.mockReturnValueOnce({
+        from: () => ({ where: () => ({ limit: async () => [{
+          id: validApprovalId, googleAccountId: "acct-uuid-1", ...connection, accountLabel: "personal",
+        }] }) }),
+      });
+      if (mode === "database") mocks.consumeGoogleWriteApproval.mockRejectedValueOnce(new Error("temporary failure"));
+      else {
+        mocks.consumeGoogleWriteApproval.mockResolvedValueOnce(null);
+        mocks.rejectGoogleWriteApproval.mockResolvedValueOnce(mode === "reconnected" ? { status: "rejected" } : null);
+      }
+      await expect(handleConfirmation({
+        approvalId: validApprovalId, user: dummyUser, conversation: dummyConversation, selectedAccount: "personal",
+      })).rejects.toThrow(mode === "database" ? "temporary failure" :
+        mode === "reconnected" ? "Request a new proposal" : "no longer available");
+      expect(mocks.rejectGoogleWriteApproval).toHaveBeenCalledTimes(mode === "database" ? 0 : 1);
+      expect(mocks.issueGoogleCapability).not.toHaveBeenCalled();
+      expect(mocks.sendGmail).not.toHaveBeenCalled();
+    });
+
     it("rejects a replaced or disconnected account before consuming its approval", async () => {
       mocks.select.mockReturnValue({
         from: () => ({ where: () => ({ limit: () => Promise.resolve([{
@@ -776,7 +833,7 @@ describe("ADK Integration & Security Suite", () => {
           userId: dummyUser.id,
           conversationId: dummyConversation.id,
           accountLabel: "personal",
-          googleAccountId: "acct-uuid-1",
+          googleAccountId: "acct-uuid-1", ...connection,
           operation: "gmail.send",
           payload: JSON.stringify(storedPayload),
           expiresAt: new Date(Date.now() + 60_000),
@@ -784,7 +841,7 @@ describe("ADK Integration & Security Suite", () => {
         }]) }) }),
       });
       mocks.consumeGoogleWriteApproval.mockResolvedValueOnce({
-        label: "personal", accountId: "acct-uuid-1", operation: "gmail.send", payload: storedPayload,
+        label: "personal", accountId: "acct-uuid-1", ...connection, operation: "gmail.send", payload: storedPayload,
       });
       mocks.sendGmail.mockResolvedValueOnce({ id: "synthetic-sent" });
 
@@ -807,9 +864,9 @@ describe("ADK Integration & Security Suite", () => {
       expect(JSON.stringify(completion)).not.toMatch(/approved@example\.test|Approved content|acct-uuid-1|user-uuid-1/);
       expect(mocks.issueGoogleCapability).toHaveBeenCalledWith(
         dummyUser.id, "personal", ["gmail.send"], 300,
-        { "gmail.send": JSON.stringify(storedPayload) }, "acct-uuid-1",
+        { "gmail.send": JSON.stringify(storedPayload) }, { id: "acct-uuid-1", ...connection },
       );
-      expect(mocks.sendGmail).toHaveBeenCalledWith(dummyUser.id, "personal", storedPayload, "acct-uuid-1");
+      expect(mocks.sendGmail).toHaveBeenCalledWith(dummyUser.id, "personal", storedPayload, { id: "acct-uuid-1", ...connection });
       expect(mocks.sendGmail).not.toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining({ to: "attacker@example.test" }), expect.anything());
       info.mockRestore();
     });
@@ -827,7 +884,7 @@ describe("ADK Integration & Security Suite", () => {
                   userId: dummyUser.id,
                   conversationId: dummyConversation.id,
                   accountLabel: "personal",
-                  googleAccountId: "acct-uuid-1",
+                  googleAccountId: "acct-uuid-1", ...connection,
                   operation: "gmail.send",
                   payload: JSON.stringify(payload),
                   expiresAt: new Date(Date.now() + 60000),
@@ -840,7 +897,7 @@ describe("ADK Integration & Security Suite", () => {
 
       mocks.consumeGoogleWriteApproval.mockResolvedValue({
         label: "personal",
-        accountId: "acct-uuid-1",
+        accountId: "acct-uuid-1", ...connection,
         operation: "gmail.send",
         payload,
       });
@@ -868,7 +925,7 @@ describe("ADK Integration & Security Suite", () => {
         ["gmail.send"],
         300,
         { "gmail.send": JSON.stringify(payload) },
-        "acct-uuid-1",
+        { id: "acct-uuid-1", ...connection },
       );
 
       // 3. Capability verified
@@ -885,7 +942,7 @@ describe("ADK Integration & Security Suite", () => {
         dummyUser.id,
         "personal",
         payload,
-        "acct-uuid-1",
+        { id: "acct-uuid-1", ...connection },
       );
 
       expect(result.output).toContain("Email sent successfully");
@@ -902,7 +959,7 @@ describe("ADK Integration & Security Suite", () => {
               userId: dummyUser.id,
               conversationId: dummyConversation.id,
               accountLabel: "personal",
-              googleAccountId: "acct-uuid-1",
+              googleAccountId: "acct-uuid-1", ...connection,
               operation: "gmail.send",
               payload: JSON.stringify(payload),
               expiresAt: new Date(Date.now() + 60000),
@@ -911,7 +968,7 @@ describe("ADK Integration & Security Suite", () => {
           }),
         }),
       });
-      mocks.consumeGoogleWriteApproval.mockResolvedValue({ label: "personal", accountId: "acct-uuid-1", operation: "gmail.send", payload });
+      mocks.consumeGoogleWriteApproval.mockResolvedValue({ label: "personal", accountId: "acct-uuid-1", ...connection, operation: "gmail.send", payload });
       mocks.sendGmail.mockRejectedValueOnce(new Error("provider token SQL stack"));
 
       await expect(handleConfirmation({
@@ -947,7 +1004,7 @@ describe("ADK Integration & Security Suite", () => {
                   userId: dummyUser.id,
                   conversationId: dummyConversation.id,
                   accountLabel: "personal",
-                  googleAccountId: "acct-uuid-1",
+                  googleAccountId: "acct-uuid-1", ...connection,
                   operation: "gmail.send",
                   payload: JSON.stringify({ to: "test@example.com" }),
                   expiresAt: new Date(Date.now() + 60000),
@@ -960,7 +1017,7 @@ describe("ADK Integration & Security Suite", () => {
 
       mocks.consumeGoogleWriteApproval.mockResolvedValueOnce({
         label: "personal",
-        accountId: "acct-uuid-1",
+        accountId: "acct-uuid-1", ...connection,
         operation: "gmail.send",
         payload: { to: "test@example.com" },
       });
@@ -1005,7 +1062,7 @@ describe("ADK Integration & Security Suite", () => {
           userId: dummyUser.id,
           conversationId: dummyConversation.id,
           accountLabel: "personal",
-          googleAccountId: "acct-uuid-1",
+          googleAccountId: "acct-uuid-1", ...connection,
           operation: "gmail.send",
           payload: JSON.stringify(badPayload),
           expiresAt: new Date(Date.now() + 60_000),
@@ -1013,7 +1070,7 @@ describe("ADK Integration & Security Suite", () => {
         }]) }) }),
       });
       mocks.consumeGoogleWriteApproval.mockResolvedValueOnce({
-        label: "personal", accountId: "acct-uuid-1", operation: "gmail.send", payload: badPayload,
+        label: "personal", accountId: "acct-uuid-1", ...connection, operation: "gmail.send", payload: badPayload,
       });
 
       const err = await handleConfirmation({
@@ -1050,12 +1107,12 @@ describe("ADK Integration & Security Suite", () => {
         mocks.select.mockReturnValueOnce({
           from: () => ({ where: () => ({ limit: () => Promise.resolve([{
             id: validApprovalId, userId: dummyUser.id, conversationId: dummyConversation.id,
-            accountLabel: "personal", googleAccountId: "acct-uuid-1", operation: c.op,
+            accountLabel: "personal", googleAccountId: "acct-uuid-1", ...connection, operation: c.op,
             payload: JSON.stringify(c.payload), expiresAt: new Date(Date.now() + 60_000), consumedAt: null,
           }]) }) }),
         });
         mocks.consumeGoogleWriteApproval.mockResolvedValueOnce({
-          label: "personal", accountId: "acct-uuid-1", operation: c.op, payload: c.payload,
+          label: "personal", accountId: "acct-uuid-1", ...connection, operation: c.op, payload: c.payload,
         });
 
         await expect(handleConfirmation({
@@ -1067,14 +1124,65 @@ describe("ADK Integration & Security Suite", () => {
       }
     });
 
-    it("marks definitive upstream rejections (403, 429, pre-execution token failure) as 'failed' rather than 'uncertain'", async () => {
+    it.each(["retry", "reconnected", "lookup failure", "uncertain"] as const)(
+      "resolves a claimed approval safely after %s", async (mode) => {
+        const { GoogleApiError, GoogleAuthorizationError } = await import("../google-api");
+        const target = { id: validApprovalId, userId: dummyUser.id, conversationId: dummyConversation.id };
+        const request = { approvalId: validApprovalId, user: dummyUser, conversation: dummyConversation };
+        const claimedAt = new Date();
+        const payload = { to: "test@example.test", subject: "Test", body: "Test" };
+        const pending = { ...target, googleAccountId: readBinding.id, ...connection, accountLabel: "personal" };
+        mocks.select.mockReturnValue({ from: () => ({ where: () => ({ limit: async () => [pending] }) }) });
+        const claim = { claimedAt, label: "personal", accountId: readBinding.id, ...connection, operation: "gmail.send", payload };
+        mocks.consumeGoogleWriteApproval.mockResolvedValueOnce(claim);
+        mocks.sendGmail.mockReset();
+        if (mode === "reconnected" || mode === "lookup failure") {
+          mocks.issueGoogleCapability.mockRejectedValueOnce(new GoogleAuthorizationError("RECONNECT_REQUIRED"));
+          if (mode === "reconnected") mocks.resolveUndispatchedApproval.mockResolvedValueOnce("rejected");
+          else mocks.resolveUndispatchedApproval.mockRejectedValueOnce(new Error("database unavailable"));
+          await expect(handleConfirmation(request)).rejects.toThrow(
+            mode === "reconnected" ? "Request a new proposal" : "database unavailable",
+          );
+          expect(mocks.sendGmail).not.toHaveBeenCalled();
+          expect(mocks.updateGoogleWriteApprovalStatus).not.toHaveBeenCalled();
+        } else {
+          mocks.sendGmail.mockRejectedValueOnce(new GoogleApiError({
+            category: "TIMEOUT", operation: mode === "retry" ? "oauth.token" : "gmail.send",
+            retryable: mode === "retry", mayHaveExecuted: mode === "uncertain",
+          }));
+          if (mode === "uncertain") {
+            await expect(handleConfirmation(request)).rejects.toThrow("CONFIRMATION_EXECUTION_FAILED");
+            expect(mocks.updateGoogleWriteApprovalStatus).toHaveBeenCalledWith({ ...target, status: "uncertain" });
+            expect(mocks.resolveUndispatchedApproval).not.toHaveBeenCalled();
+            expect(mocks.sendGmail).toHaveBeenCalledOnce();
+            return;
+          }
+          mocks.resolveUndispatchedApproval.mockResolvedValueOnce("pending");
+          await expect(handleConfirmation(request)).rejects.toMatchObject({ category: "TIMEOUT" });
+          expect(mocks.sendGmail).toHaveBeenCalledOnce();
+          expect(mocks.updateGoogleWriteApprovalStatus).not.toHaveBeenCalled();
+          // A fresh confirmation wins the claim. A competitor and a replay lose.
+          mocks.consumeGoogleWriteApproval.mockResolvedValueOnce(claim).mockResolvedValue(null);
+          mocks.rejectGoogleWriteApproval.mockResolvedValue(null);
+          mocks.sendGmail.mockResolvedValueOnce({ id: "sent" });
+          const attempts = await Promise.allSettled([handleConfirmation(request), handleConfirmation(request)]);
+          expect(attempts.filter((attempt) => attempt.status === "fulfilled")).toHaveLength(1);
+          await expect(handleConfirmation(request)).rejects.toThrow("no longer available");
+          expect(mocks.issueGoogleCapability).toHaveBeenCalledTimes(2);
+          expect(mocks.verifyGoogleCapability).toHaveBeenCalledTimes(2);
+          expect(mocks.sendGmail).toHaveBeenCalledTimes(2);
+        }
+        expect(mocks.resolveUndispatchedApproval).toHaveBeenCalledWith({ ...target, claimedAt, retryable: true });
+      },
+    );
+
+    it("marks definitive upstream rejections (403, 429) as 'failed' rather than 'uncertain'", async () => {
       const { GoogleApiError } = await import("../google-api");
       const payload = { to: "a@example.com", subject: "S", body: "B" };
 
       for (const apiErr of [
         new GoogleApiError({ category: "UPSTREAM_PERMISSION", status: 403, retryable: false, mayHaveExecuted: false, operation: "gmail.send" }),
         new GoogleApiError({ category: "RATE_LIMITED", status: 429, retryable: false, retryAfterMs: 30_000, mayHaveExecuted: false, operation: "gmail.send" }),
-        new GoogleApiError({ category: "TIMEOUT", retryable: true, mayHaveExecuted: false, operation: "oauth.token" }),
       ]) {
         mocks.sendGmail.mockReset();
         mocks.updateGoogleWriteApprovalStatus.mockClear();
@@ -1082,12 +1190,12 @@ describe("ADK Integration & Security Suite", () => {
         mocks.select.mockReturnValueOnce({
           from: () => ({ where: () => ({ limit: () => Promise.resolve([{
             id: validApprovalId, userId: dummyUser.id, conversationId: dummyConversation.id,
-            accountLabel: "personal", googleAccountId: "acct-uuid-1", operation: "gmail.send",
+            accountLabel: "personal", googleAccountId: "acct-uuid-1", ...connection, operation: "gmail.send",
             payload: JSON.stringify(payload), expiresAt: new Date(Date.now() + 60_000), consumedAt: null,
           }]) }) }),
         });
         mocks.consumeGoogleWriteApproval.mockResolvedValueOnce({
-          label: "personal", accountId: "acct-uuid-1", operation: "gmail.send", payload,
+          label: "personal", accountId: "acct-uuid-1", ...connection, operation: "gmail.send", payload,
         });
 
         await expect(handleConfirmation({
@@ -1269,10 +1377,9 @@ describe("ADK Integration & Security Suite", () => {
       expect(agent.instruction).not.toContain("selected the Personal");
     });
 
-    it("configures model according to GOOGLE_GEMINI_MODEL or defaults to gemini-2.0-flash", () => {
-      expect(getAdkModel()).toBe("gemini-2.0-flash");
-      vi.stubEnv("GOOGLE_GEMINI_MODEL", "gemini-2.5-pro");
-      expect(getAdkModel()).toBe("gemini-2.5-pro");
+    it.each([undefined, "  ", " custom-model "])("selects Gemini for override %s", (override) => {
+      vi.stubEnv("GOOGLE_GEMINI_MODEL", override);
+      expect(getAdkModel()).toBe(override?.trim() || "gemini-3.6-flash");
       vi.unstubAllEnvs();
     });
 
@@ -1322,6 +1429,8 @@ describe("ADK Integration & Security Suite", () => {
       const result = await searchTool.runAsync({ args: { query: "budget" }, toolContext: {} as never });
 
       expect(mocks.getGmailMessageMetadata).toHaveBeenCalledTimes(2);
+      expect(mocks.getGmailMessageMetadata).toHaveBeenCalledWith(dummyUser.id, "personal", "m1", readBinding);
+      expect(mocks.getGmailMessageMetadata).toHaveBeenCalledWith(dummyUser.id, "personal", "m2", readBinding);
       expect(mocks.getGmailMessage).not.toHaveBeenCalled();
       expect(result).toEqual({
         messages: [
@@ -1375,8 +1484,8 @@ describe("ADK Integration & Security Suite", () => {
 
       const result = await docsSearch.runAsync({ args: { name: "Q4 Roadmap" }, toolContext: {} as never });
 
-      expect(mocks.searchDocuments).toHaveBeenNthCalledWith(1, dummyUser.id, "work", "Q4 Roadmap", "exact", undefined, "acct-uuid-1");
-      expect(mocks.searchDocuments).toHaveBeenNthCalledWith(2, dummyUser.id, "work", "Q4 Roadmap", "partial", undefined, "acct-uuid-1");
+      expect(mocks.searchDocuments).toHaveBeenNthCalledWith(1, dummyUser.id, "work", "Q4 Roadmap", "exact", undefined, readBinding);
+      expect(mocks.searchDocuments).toHaveBeenNthCalledWith(2, dummyUser.id, "work", "Q4 Roadmap", "partial", undefined, readBinding);
       expect(result).toEqual({
         files: [{
           documentId: "doc-99",
@@ -1754,7 +1863,7 @@ describe("ADK Integration & Security Suite", () => {
       const result = await docsSearch.runAsync({ args: { name: "Budget 2026" }, toolContext: {} as never }) as { files: unknown[]; matchModeUsed: string };
 
       expect(mocks.searchDocuments).toHaveBeenCalledTimes(1);
-      expect(mocks.searchDocuments).toHaveBeenCalledWith(dummyUser.id, "personal", "Budget 2026", "exact", undefined, "acct-uuid-1");
+      expect(mocks.searchDocuments).toHaveBeenCalledWith(dummyUser.id, "personal", "Budget 2026", "exact", undefined, readBinding);
       expect(result.matchModeUsed).toBe("exact");
       expect(result.files).toHaveLength(1);
     });
@@ -1773,7 +1882,7 @@ describe("ADK Integration & Security Suite", () => {
       }) as { files: unknown[]; matchModeUsed: string; nextPageToken?: string };
 
       expect(mocks.searchDocuments).toHaveBeenCalledTimes(1);
-      expect(mocks.searchDocuments).toHaveBeenCalledWith(dummyUser.id, "personal", "Budget 2026", "exact", "next-123", "acct-uuid-1");
+      expect(mocks.searchDocuments).toHaveBeenCalledWith(dummyUser.id, "personal", "Budget 2026", "exact", "next-123", readBinding);
       expect(result.matchModeUsed).toBe("exact");
       expect(result.nextPageToken).toBe("next-123");
     });
@@ -1799,11 +1908,11 @@ describe("ADK Integration & Security Suite", () => {
         .find((t) => t.name === "personal_calendar_list")!;
 
       await calList.runAsync({ args: {}, toolContext: {} as never });
-      expect(mocks.listCalendarEvents).toHaveBeenCalledWith(dummyUser.id, "personal", "primary", undefined, undefined, "acct-uuid-1");
+      expect(mocks.listCalendarEvents).toHaveBeenCalledWith(dummyUser.id, "personal", "primary", undefined, undefined, readBinding);
 
       mocks.listCalendarEvents.mockResolvedValue({ items: [] });
       await calList.runAsync({ args: { calendarId: "   " }, toolContext: {} as never });
-      expect(mocks.listCalendarEvents).toHaveBeenLastCalledWith(dummyUser.id, "personal", "primary", undefined, undefined, "acct-uuid-1");
+      expect(mocks.listCalendarEvents).toHaveBeenLastCalledWith(dummyUser.id, "personal", "primary", undefined, undefined, readBinding);
     });
 
     it("calendar.get defaults calendarId to 'primary' when omitted or empty", async () => {
@@ -1812,11 +1921,11 @@ describe("ADK Integration & Security Suite", () => {
         .find((t) => t.name === "personal_calendar_get")!;
 
       await calGet.runAsync({ args: { eventId: "ev1" }, toolContext: {} as never });
-      expect(mocks.getCalendarEvent).toHaveBeenCalledWith(dummyUser.id, "personal", "ev1", "primary", "acct-uuid-1");
+      expect(mocks.getCalendarEvent).toHaveBeenCalledWith(dummyUser.id, "personal", "ev1", "primary", readBinding);
 
       mocks.getCalendarEvent.mockResolvedValue({ id: "ev1", summary: "Meeting" });
       await calGet.runAsync({ args: { eventId: "ev1", calendarId: "" }, toolContext: {} as never });
-      expect(mocks.getCalendarEvent).toHaveBeenLastCalledWith(dummyUser.id, "personal", "ev1", "primary", "acct-uuid-1");
+      expect(mocks.getCalendarEvent).toHaveBeenLastCalledWith(dummyUser.id, "personal", "ev1", "primary", readBinding);
     });
 
     it("calendar event proposal defaults calendarId to 'primary' when omitted", async () => {

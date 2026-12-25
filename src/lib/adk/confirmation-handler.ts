@@ -6,6 +6,7 @@ import { getDatabase } from "../db";
 import { googleWriteApprovals, type Conversation, type User } from "../db/schema";
 import {
   googleBroker,
+  ApprovalInvalidatedError,
   GoogleApiError,
   GoogleAuthorizationError,
   GoogleInputValidationError,
@@ -13,7 +14,7 @@ import {
   verifyGoogleCapability,
   type GoogleOperation,
 } from "../google-api";
-import { consumeGoogleWriteApproval, updateGoogleWriteApprovalStatus } from "../google-write-approvals";
+import { consumeGoogleWriteApproval, rejectGoogleWriteApproval, resolveUndispatchedApproval, updateGoogleWriteApprovalStatus } from "../google-write-approvals";
 import { logEvent, sanitizeErrorCategory } from "../observability";
 
 export interface ConfirmationHandlerResult {
@@ -67,7 +68,7 @@ interface ConfirmationParams {
   selectedAccount?: string;
 }
 
-type ApprovalStatus = "approved" | "failed" | "uncertain";
+type ApprovalStatus = "pending" | "approved" | "failed" | "uncertain" | "rejected";
 
 export async function handleConfirmation(params: ConfirmationParams): Promise<ConfirmationHandlerResult> {
   const startedAt = Date.now();
@@ -115,6 +116,7 @@ async function executeConfirmation(
         eq(googleWriteApprovals.id, approvalId),
         eq(googleWriteApprovals.userId, user.id),
         eq(googleWriteApprovals.conversationId, conversation.id),
+        eq(googleWriteApprovals.status, "pending"),
         isNull(googleWriteApprovals.consumedAt),
         gt(googleWriteApprovals.expiresAt, now),
       ),
@@ -139,21 +141,28 @@ async function executeConfirmation(
 
   // 4. Validate account status and identity
   const account = await findGoogleAccount(user.id, pending.accountLabel);
-  if (!account || account.status !== "active" || account.id !== pending.googleAccountId) {
+  const target = { id: pending.id, userId: user.id, conversationId: conversation.id };
+  async function rejectIfReconnected(): Promise<never> {
+    if (await rejectGoogleWriteApproval({ ...target, onlyIfReconnected: true })) {
+      setApprovalStatus("rejected");
+      throw new ApprovalInvalidatedError();
+    }
+    throw new Error("This approval is no longer available.");
+  }
+  if (!account || account.id !== pending.googleAccountId || !pending.identityId || !pending.connectionId) {
     throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
   }
+  if (account.identityId !== pending.identityId || account.connectionId !== pending.connectionId) {
+    return rejectIfReconnected();
+  }
+  if (account.status !== "active") throw new GoogleAuthorizationError("RECONNECT_REQUIRED");
 
   // 5. Atomically consume the approval
-  const consumed = await consumeGoogleWriteApproval({
-    id: pending.id,
-    userId: user.id,
-    conversationId: conversation.id,
-  });
+  const consumed = await consumeGoogleWriteApproval(target);
+  // A reconnect may have won the race after the first account check.
+  if (!consumed) return rejectIfReconnected();
 
-  if (!consumed) {
-    throw new Error("The approval could not be consumed (it may have been consumed concurrently or expired).");
-  }
-
+  const binding = { id: consumed.accountId, identityId: consumed.identityId, connectionId: consumed.connectionId };
   const operation = consumed.operation;
   let executionStarted = false;
   try {
@@ -164,7 +173,7 @@ async function executeConfirmation(
       [operation],
       300,
       { [operation]: JSON.stringify(consumed.payload) },
-      consumed.accountId,
+      binding,
     );
     await verifyGoogleCapability(capability, user.id, consumed.label, operation, consumed.payload);
 
@@ -182,7 +191,7 @@ async function executeConfirmation(
             subject: String(input.subject ?? ""),
             body: String(input.body ?? ""),
           },
-          consumed.accountId,
+          binding,
         );
         break;
       }
@@ -194,7 +203,7 @@ async function executeConfirmation(
           consumed.label,
           (input.event ?? {}) as Record<string, unknown>,
           input.calendarId ? String(input.calendarId) : "primary",
-          consumed.accountId,
+          binding,
         );
         break;
       }
@@ -205,7 +214,7 @@ async function executeConfirmation(
           user.id,
           consumed.label,
           String(input.title ?? "Untitled Document"),
-          consumed.accountId,
+          binding,
         );
         break;
       }
@@ -217,7 +226,7 @@ async function executeConfirmation(
           consumed.label,
           String(input.documentId ?? ""),
           String(input.text ?? ""),
-          consumed.accountId,
+          binding,
         );
         break;
       }
@@ -237,9 +246,19 @@ async function executeConfirmation(
       setApprovalStatus("failed");
       throw error;
     }
-    if (error instanceof GoogleAuthorizationError) {
-      await updateGoogleWriteApprovalStatus({ id: approvalId, userId: user.id, conversationId: conversation.id, status: "failed" });
-      setApprovalStatus("failed");
+    // Broker entry precedes OAuth refresh and the final connection check. Only
+    // known pre-dispatch failures may release a claim for manual confirmation.
+    const tokenFailure = error instanceof GoogleApiError && error.operation === "oauth.token" && !error.mayHaveExecuted;
+    if (!executionStarted || tokenFailure || error instanceof GoogleAuthorizationError) {
+      const retryable = error instanceof GoogleApiError ? error.retryable && !error.mayHaveExecuted
+        : error instanceof GoogleAuthorizationError ? error.code === "RECONNECT_REQUIRED"
+        : !executionStarted;
+      const status = await resolveUndispatchedApproval({ ...target, claimedAt: consumed.claimedAt, retryable });
+      if (status === "rejected") {
+        setApprovalStatus(status);
+        throw new ApprovalInvalidatedError();
+      }
+      if (status === "pending" || status === "failed") setApprovalStatus(status);
       throw error;
     }
     if (error instanceof GoogleApiError) {
@@ -248,9 +267,8 @@ async function executeConfirmation(
       setApprovalStatus(status);
       throw new Error("CONFIRMATION_EXECUTION_FAILED");
     }
-    const status = executionStarted ? "uncertain" : "failed";
-    await updateGoogleWriteApprovalStatus({ id: approvalId, userId: user.id, conversationId: conversation.id, status });
-    setApprovalStatus(status);
+    await updateGoogleWriteApprovalStatus({ ...target, status: "uncertain" });
+    setApprovalStatus("uncertain");
     throw new Error("CONFIRMATION_EXECUTION_FAILED");
   }
 }

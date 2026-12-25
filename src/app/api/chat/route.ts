@@ -30,6 +30,7 @@ import {
 } from "../../../lib/auth";
 import {
   GoogleApiError,
+  ApprovalInvalidatedError,
   GoogleAuthorizationError,
   GoogleInputValidationError,
 } from "../../../lib/google-api";
@@ -96,6 +97,37 @@ function getTimeoutMs(): number {
   return Number.isFinite(configuredTimeout) && configuredTimeout > 0
     ? configuredTimeout
     : DEFAULT_TIMEOUT_MS;
+}
+
+function startAgentDeadline(client: AbortSignal) {
+  const controller = new AbortController();
+  let cause: "timeout" | "cancellation" | undefined;
+  function cancel(first: "timeout" | "cancellation") {
+    if (cause) return;
+    cause = first;
+    controller.abort();
+  }
+  const disconnect = () => cancel("cancellation");
+  client.addEventListener("abort", disconnect);
+  if (client.aborted) disconnect();
+  const timer = setTimeout(() => cancel("timeout"), getTimeoutMs());
+  return {
+    signal: controller.signal,
+    get cause() { return cause; },
+    disconnect,
+    dispose() {
+      clearTimeout(timer);
+      client.removeEventListener("abort", disconnect);
+    },
+  };
+}
+
+async function saveAssistant(conversationId: string, content: string, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const saved = await appendMessage({ conversationId, role: "assistant", content, signal });
+  // A cancellation during COMMIT suppresses success even if the write is durable.
+  signal.throwIfAborted();
+  return saved;
 }
 
 function isChatRequest(value: unknown): value is ChatRequest {
@@ -218,7 +250,7 @@ function observeSseStream(
       try {
         await reader.cancel(reason);
       } finally {
-        finish("cancellation");
+        finish(getTerminalOutcome?.() === "timeout" ? "timeout" : "cancellation");
       }
     },
   });
@@ -300,13 +332,15 @@ function agentErrorCategory(error: unknown): ErrorCategory {
 }
 
 function logChatCompletion(statusCode: number, startedAt: number) {
-  const outcome: OperationOutcome = statusCode < 400 ? "success" : "failure";
+  const outcome: OperationOutcome = statusCode === 504 ? "timeout" : statusCode < 400 ? "success" : "failure";
   const errorCategory: ErrorCategory | undefined = statusCode < 400
     ? undefined
     : statusCode === 401 || statusCode === 403
     ? "authorization"
     : statusCode === 400
     ? "invalid_request"
+    : statusCode === 504
+    ? "timeout"
     : statusCode === 503
     ? "configuration"
     : "unknown";
@@ -397,8 +431,14 @@ async function handlePost(request: Request, requestId: string) {
   // 1. Check for explicit confirmation command before invoking LLM
   const confirmationId = parseConfirmationCommand(body.message);
   if (confirmationId) {
+    const deadline = startAgentDeadline(request.signal);
     if (isStreamingRequested) {
+      let readerCancelled = false;
       const stream = new ReadableStream({
+        cancel() {
+          readerCancelled = true;
+          deadline.disconnect();
+        },
         async start(controller) {
           const encoder = new TextEncoder();
           const send = (data: Record<string, unknown>) => {
@@ -416,6 +456,7 @@ async function handlePost(request: Request, requestId: string) {
               content: body.message.trim(),
             });
 
+            deadline.signal.throwIfAborted();
             const result = await handleConfirmation({
               approvalId: confirmationId,
               user: authenticatedUser,
@@ -423,11 +464,7 @@ async function handlePost(request: Request, requestId: string) {
               selectedAccount: body.account,
             });
 
-            const saved = await appendMessage({
-              conversationId: conversation.id,
-              role: "assistant",
-              content: result.output,
-            });
+            const saved = await saveAssistant(conversation.id, result.output, deadline.signal);
 
             send({ type: "text_delta", text: result.output });
             send({
@@ -435,9 +472,17 @@ async function handlePost(request: Request, requestId: string) {
               messageId: saved && typeof saved === "object" && "id" in saved ? saved.id : randomUUID(),
             });
           } catch (error) {
+            if (deadline.cause === "timeout") {
+              send({ type: "error", error: "The agent request timed out." });
+              return;
+            }
+            if (deadline.cause === "cancellation") {
+              send({ type: "activity", id: "cancel", label: "Cancelled", status: "cancelled" });
+              return;
+            }
             logRequestFailure(requestId, "confirmation");
             let errMsg = "The confirmation could not be completed.";
-            if (error instanceof GoogleInputValidationError) {
+            if (error instanceof ApprovalInvalidatedError || error instanceof GoogleInputValidationError) {
               errMsg = error.message;
             } else if (
               error instanceof GoogleAuthorizationError &&
@@ -464,11 +509,12 @@ async function handlePost(request: Request, requestId: string) {
             }
             send({ type: "error", error: errMsg });
           } finally {
-            controller.close();
+            deadline.dispose();
+            if (!readerCancelled) controller.close();
           }
         },
       });
-      return createSseResponse(stream, requestId, conversation.id);
+      return createSseResponse(stream, requestId, conversation.id, () => deadline.cause);
     }
 
     // Non-streaming confirmation
@@ -479,6 +525,7 @@ async function handlePost(request: Request, requestId: string) {
         content: body.message.trim(),
       });
 
+      deadline.signal.throwIfAborted();
       const result = await handleConfirmation({
         approvalId: confirmationId,
         user: authenticatedUser,
@@ -486,11 +533,7 @@ async function handlePost(request: Request, requestId: string) {
         selectedAccount: body.account,
       });
 
-      await appendMessage({
-        conversationId: conversation.id,
-        role: "assistant",
-        content: result.output,
-      });
+      await saveAssistant(conversation.id, result.output, deadline.signal);
 
       const response = NextResponse.json({ output: result.output });
       response.cookies.set(ACTIVE_CONVERSATION_COOKIE, conversation.id, {
@@ -502,7 +545,10 @@ async function handlePost(request: Request, requestId: string) {
       });
       return response;
     } catch (error) {
+      if (deadline.cause === "timeout") return errorResponse("The agent request timed out.", 504);
+      deadline.signal.throwIfAborted();
       logRequestFailure(requestId, "confirmation");
+      if (error instanceof ApprovalInvalidatedError) return errorResponse(error.message, 409);
       if (error instanceof GoogleInputValidationError) {
         return errorResponse(error.message, 400);
       }
@@ -544,6 +590,8 @@ async function handlePost(request: Request, requestId: string) {
         );
       }
       return errorResponse("The confirmation could not be completed.", 500);
+    } finally {
+      deadline.dispose();
     }
   }
 
@@ -640,9 +688,15 @@ async function handlePost(request: Request, requestId: string) {
     return errorResponse("Conversation history could not be prepared.", 502);
   }
 
+  const deadline = startAgentDeadline(request.signal);
   if (isStreamingRequested) {
     let terminalOutcome: OperationOutcome | undefined;
+    let readerCancelled = false;
     const stream = new ReadableStream({
+      cancel() {
+        readerCancelled = true;
+        deadline.disconnect();
+      },
       async start(streamController) {
         const encoder = new TextEncoder();
         const send = (data: Record<string, unknown>) => {
@@ -651,27 +705,16 @@ async function handlePost(request: Request, requestId: string) {
           } catch {}
         };
 
-        const controller = new AbortController();
-        const onClientAbort = () => controller.abort();
-        request.signal.addEventListener("abort", onClientAbort);
-        if (request.signal.aborted) onClientAbort();
-        let deadlineExpired = false;
-        const timeout = setTimeout(() => {
-          deadlineExpired = true;
-          controller.abort();
-        }, getTimeoutMs());
-
         const events: Event[] = [];
         const pendingTools = new Map<string, { operation: OperationName; startedAt: number }>();
         const agentStartedAt = Date.now();
         let agentOutcome: OperationOutcome = "failure";
         let agentFailure: ErrorCategory | undefined;
         let accumulatedText = "";
-        let completedNormally = false;
+        let saving = false;
 
         if (request.signal.aborted) {
-          clearTimeout(timeout);
-          request.signal.removeEventListener("abort", onClientAbort);
+          deadline.dispose();
           logAgentCompletion(agentStartedAt, "cancellation");
           streamController.close();
           return;
@@ -692,7 +735,7 @@ async function handlePost(request: Request, requestId: string) {
               ],
             },
             runConfig: { streamingMode: StreamingMode.SSE },
-            abortSignal: controller.signal,
+            abortSignal: deadline.signal,
           })) {
             events.push(event);
             observeToolEvents(event, pendingTools);
@@ -752,26 +795,22 @@ async function handlePost(request: Request, requestId: string) {
             }
           }
 
-          if (request.signal.aborted) {
-            agentOutcome = "cancellation";
-            send({
-              type: "activity",
-              id: "cancel",
-              label: "Cancelled by user",
-              status: "cancelled",
-            });
-          } else {
-            completedNormally = true;
-            agentOutcome = "success";
-          }
+          // ADK can finish iteration normally when its invocation is aborted.
+          deadline.signal.throwIfAborted();
+          const assistantText = extractFinalResponse(events) || accumulatedText ||
+            "I was unable to complete your request.";
+          saving = true;
+          const saved = await saveAssistant(conversation.id, assistantText, deadline.signal);
+          send({ type: "final", messageId: saved?.id ?? randomUUID() });
+          agentOutcome = "success";
         } catch (error) {
-          if (deadlineExpired) {
+          if (deadline.cause === "timeout") {
             agentOutcome = "timeout";
             agentFailure = "timeout";
             logRequestFailure(requestId, "agent_timeout");
             send({ type: "error", error: "The agent request timed out." });
           } else if (
-            controller.signal.aborted ||
+            deadline.signal.aborted ||
             isAbortError(error)
           ) {
             agentOutcome = "cancellation";
@@ -781,6 +820,10 @@ async function handlePost(request: Request, requestId: string) {
               label: request.signal.aborted ? "Cancelled by user" : "Cancelled",
               status: "cancelled",
             });
+          } else if (saving) {
+            agentFailure = "database";
+            logRequestFailure(requestId, "database");
+            send({ type: "error", error: "The assistant response could not be saved." });
           } else if (error instanceof GoogleInputValidationError) {
             agentFailure = "invalid_input";
             logRequestFailure(requestId, "input_validation");
@@ -821,58 +864,22 @@ async function handlePost(request: Request, requestId: string) {
             });
           }
         } finally {
-          clearTimeout(timeout);
-          request.signal.removeEventListener("abort", onClientAbort);
+          deadline.dispose();
           terminalOutcome = agentOutcome;
           logAgentCompletion(agentStartedAt, agentOutcome, agentFailure);
           finishPendingTools(pendingTools, agentOutcome, agentFailure);
         }
 
-        if (completedNormally) {
-          const assistantText =
-            extractFinalResponse(events) ||
-            accumulatedText ||
-            "I was unable to complete your request.";
-          try {
-            const saved = await appendMessage({
-              conversationId: conversation.id,
-              role: "assistant",
-              content: assistantText,
-            });
-            send({
-              type: "final",
-              messageId:
-                saved && typeof saved === "object" && "id" in saved
-                  ? saved.id
-                  : randomUUID(),
-            });
-          } catch {
-            terminalOutcome = "failure";
-            logRequestFailure(requestId, "database");
-            send({
-              type: "error",
-              error: "The assistant response could not be saved.",
-            });
-          }
-        }
-
-        streamController.close();
+        if (!readerCancelled) streamController.close();
       },
     });
 
-    return createSseResponse(stream, requestId, conversation.id, () => terminalOutcome);
+    return createSseResponse(stream, requestId, conversation.id, () => terminalOutcome ?? deadline.cause);
   }
 
   // Non-streaming normal agent path
-  const controller = new AbortController();
-  let timedOut = false;
-  const onClientAbort = () => controller.abort();
-  request.signal.addEventListener("abort", onClientAbort);
-  if (request.signal.aborted) controller.abort();
-  const timeout = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, getTimeoutMs());
+  let assistantText: string;
+  let saving = false;
   const events: Event[] = [];
   const pendingTools = new Map<string, { operation: OperationName; startedAt: number }>();
   const agentStartedAt = Date.now();
@@ -889,32 +896,27 @@ async function handlePost(request: Request, requestId: string) {
           },
         ],
       },
-      abortSignal: controller.signal,
+      abortSignal: deadline.signal,
     })) {
       events.push(event);
       observeToolEvents(event, pendingTools);
     }
-    if (request.signal.aborted) {
-      throw new DOMException("The client request was aborted.", "AbortError");
-    }
-    if (timedOut) {
-      throw new DOMException("The agent request timed out.", "AbortError");
-    }
+    deadline.signal.throwIfAborted();
+    assistantText = extractFinalResponse(events) || "I was unable to complete your request.";
+    saving = true;
+    await saveAssistant(conversation.id, assistantText, deadline.signal);
   } catch (error) {
-    const abortError = isAbortError(error);
-    const cancelled =
-      request.signal.aborted ||
-      (!timedOut &&
-        (abortError ||
-          (error instanceof OpenRouterError && error.code === "REQUEST")));
-    const requestTimedOut = !cancelled && timedOut;
+    const requestTimedOut = deadline.cause === "timeout";
+    const cancelled = deadline.cause === "cancellation" ||
+      (!requestTimedOut && (isAbortError(error) ||
+        (error instanceof OpenRouterError && error.code === "REQUEST")));
     const integrationTimedOut =
       (error instanceof GoogleApiError && error.category === "TIMEOUT") ||
       (error instanceof OpenRouterError && error.code === "TIMEOUT");
     const outcome: OperationOutcome = cancelled
       ? "cancellation"
       : requestTimedOut || integrationTimedOut ? "timeout" : "failure";
-    const category = cancelled ? undefined : outcome === "timeout" ? "timeout" : agentErrorCategory(error);
+    const category = cancelled ? undefined : outcome === "timeout" ? "timeout" : saving ? "database" : agentErrorCategory(error);
     logAgentCompletion(agentStartedAt, outcome, category);
     finishPendingTools(pendingTools, outcome, category);
     if (cancelled) {
@@ -924,6 +926,7 @@ async function handlePost(request: Request, requestId: string) {
       logRequestFailure(requestId, "agent_timeout");
       return errorResponse("The agent request timed out.", 504);
     }
+    if (saving) return databaseErrorResponse(error, requestId);
     if (error instanceof GoogleInputValidationError) {
       logRequestFailure(requestId, "input_validation");
       return errorResponse(error.message, 400);
@@ -954,23 +957,10 @@ async function handlePost(request: Request, requestId: string) {
       502,
     );
   } finally {
-    clearTimeout(timeout);
-    request.signal.removeEventListener("abort", onClientAbort);
+    deadline.dispose();
   }
   logAgentCompletion(agentStartedAt, "success");
   finishPendingTools(pendingTools, "success");
-
-  const assistantText =
-    extractFinalResponse(events) || "I was unable to complete your request.";
-  try {
-    await appendMessage({
-      conversationId: conversation.id,
-      role: "assistant",
-      content: assistantText,
-    });
-  } catch (error) {
-    return databaseErrorResponse(error, requestId);
-  }
 
   const response = NextResponse.json({ output: assistantText });
   response.cookies.set(ACTIVE_CONVERSATION_COOKIE, conversation.id, {
