@@ -15,6 +15,11 @@ export const users = pgTable(
   (table) => [uniqueIndex("users_google_subject_unique").on(table.googleSubject), index("users_email_idx").on(table.email)],
 );
 
+export const githubConnections = pgTable("github_connections", {
+  userId: uuid("user_id").primaryKey().references(() => users.id, { onDelete: "cascade" }),
+  tokenCiphertext: text("token_ciphertext").notNull(),
+});
+
 export const sessions = pgTable(
   "sessions",
   {

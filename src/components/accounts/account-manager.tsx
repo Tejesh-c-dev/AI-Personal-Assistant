@@ -9,6 +9,7 @@ import {
   validateAccountLabelClient,
 } from "./account-api";
 import { Icon } from "../ui/icons";
+import { GitHubConnection } from "./github-connection";
 
 type AccountManagerProps = {
   isOpen: boolean;
@@ -447,6 +448,7 @@ export function AccountManager({
               </p>
             </form>
           </div>
+          <GitHubConnection />
         </div>
 
         {/* Footer */}

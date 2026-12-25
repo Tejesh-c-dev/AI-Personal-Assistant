@@ -16,6 +16,9 @@ export interface PendingApprovalPreview {
 }
 
 export function mapToolToActivityLabel(toolName: string): MappedActivity {
+  if (["github_search_repositories", "github_issue_read", "github_pull_request_read"].includes(toolName)) {
+    return { label: "Looking up GitHub", category: "general" };
+  }
   if (toolName === "web_search") return { label: "Searching the web", category: "general" };
   const normalized = toolName.toLowerCase();
 

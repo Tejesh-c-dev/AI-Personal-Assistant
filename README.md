@@ -1,5 +1,14 @@
 This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
 
+## GitHub read-only lookups
+
+1. Configure a dedicated server-only `GITHUB_TOKEN_ENCRYPTION_KEY` with 32 random bytes encoded as standard base64. Generate it locally with `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"`. Keep it stable across instances. Replacing it requires users to enter their tokens again.
+2. Include `0012_github_connections.sql` in the approved Drizzle migration rollout before saving connections.
+3. In [GitHub token settings](https://github.com/settings/personal-access-tokens/new), choose the repository owner, an expiration and only the repositories needed. Use read-only Metadata, Issues and Pull requests permissions. Leave other permissions disabled. Organization approval may be required.
+4. Sign in, open **Manage Accounts**, and save the token in the GitHub section. Saving checks the fine-grained token format. GitHub checks access during lookup. To remove access, disconnect here and revoke the token on GitHub.
+
+Mention GitHub on each lookup turn, for example `Find GitHub repositories matching user:octocat` or `Summarize GitHub issue octocat/Hello-World#1`. A GitHub URL also activates the tools. The assistant can search repositories and read a specific issue or pull request by number. Results go to the configured model and summaries can be saved in chat history. Keep tokens out of chat.
+
 ## Local setup
 
 Use Node.js 24.13.0 or newer and npm 11.8.0 or newer. The Vercel project's selected Node.js runtime still needs to be verified manually in the Vercel project settings; `.nvmrc` and `package.json` do not confirm the deployed runtime.

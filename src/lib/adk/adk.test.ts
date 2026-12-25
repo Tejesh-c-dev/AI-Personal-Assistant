@@ -1345,6 +1345,20 @@ describe("ADK Integration & Security Suite", () => {
   });
 
   describe("5. Agent Runner Infrastructure", () => {
+    it("enables GitHub reads independently of Google selection on GitHub turns", () => {
+      const { runner } = createRequestScopedRunner({
+        user: dummyUser,
+        conversation: dummyConversation,
+        selectedAccount: "both",
+        connectedLabels: [],
+        message: "Look up https://github.com/example/demo/issues/1",
+      });
+      const agent = runner.agent as unknown as { tools: { name: string }[] };
+      expect(agent.tools.map(tool => tool.name)).toEqual([
+        "github_search_repositories", "github_issue_read", "github_pull_request_read", "web_search",
+      ]);
+    });
+
     it("creates isolated Runner with request-scoped tools and InMemorySessionService", () => {
       const { runner, sessionService, appName } = createRequestScopedRunner({
         user: dummyUser,
